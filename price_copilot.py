@@ -521,6 +521,75 @@ CONFIG = {
 }
 
 
+B2B_TIERS = [10, 30, 50, 100]
+B2B_DISCOUNT = {10: 0.03, 30: 0.07, 50: 0.10, 100: 0.15}
+
+
+def b2b_plan(cost, price: float, cfg: dict, market: dict) -> dict:
+    """B2B 유통가 전략 — 수수료 0%(직거래) 가정, 주문당 배송 1회."""
+    min_m = cfg["min_margin"]
+    target_m = cfg["target_margin"]
+    ship = cfg["ship_cost"]
+    pack = cfg["packing"]
+
+    if cost is None:
+        return {"적합도": "🟡 매입가 필요", "추천수량": None, "B2B 단가": None,
+                "B2B 마진율(%)": None, "시장 대비(%)": None,
+                "근거": "매입가를 입력해야 B2B 유통가를 계산할 수 있습니다.", "후보": []}
+
+    market_unit = market["low_eff"] if market.get("ok") else None
+    rows = []
+    for n in B2B_TIERS:
+        floor_unit = (cost * n + ship + pack) / (n * (1 - min_m)) if min_m < 1 else 0
+        suggested = price * (1 - B2B_DISCOUNT[n])
+        unit = max(_round100(suggested), _ceil100(floor_unit))
+        total = unit * n
+        profit = total - cost * n - ship - pack
+        rows.append({
+            "수량": n,
+            "개당 단가": int(unit),
+            "총액": int(total),
+            "이익": int(round(profit)),
+            "마진율(%)": round(profit / total * 100, 1) if total else 0.0,
+            "시장 대비(%)": round((unit / market_unit - 1) * 100, 1) if market_unit else None,
+        })
+
+    ok_rows = [r for r in rows if r["마진율(%)"] >= min_m * 100]
+    best = None
+    if ok_rows:
+        competitive = [r for r in ok_rows
+                       if market_unit and r["개당 단가"] <= market_unit * 1.02]
+        best = (competitive or ok_rows)[-1]
+
+    if not ok_rows:
+        fit = "⛔ 부적합"
+    elif best and market_unit and best["개당 단가"] <= market_unit:
+        fit = "✅ B2B 추천"
+    elif best and best["마진율(%)"] >= target_m * 100:
+        fit = "🟡 B2B 검토"
+    else:
+        fit = "⚪ 우선순위 낮음"
+
+    if best:
+        reason = (f"{best['수량']}개 기준 개당 {best['개당 단가']:,}원 · "
+                  f"마진 {best['마진율(%)']:.1f}%")
+        if best["시장 대비(%)"] is not None:
+            reason += f" · 시장 최저 대비 {best['시장 대비(%)']:+.1f}%"
+        reason += " (수수료 0%·직거래 가정)"
+    else:
+        reason = "최소 마진을 지키는 수량 구간이 없습니다. 원가 협상이나 소량 구간 조정이 필요합니다."
+
+    return {
+        "적합도": fit,
+        "추천수량": best["수량"] if best else None,
+        "B2B 단가": best["개당 단가"] if best else None,
+        "B2B 마진율(%)": best["마진율(%)"] if best else None,
+        "시장 대비(%)": best["시장 대비(%)"] if best else None,
+        "근거": reason,
+        "후보": rows,
+    }
+
+
 def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> None:
     """붙여넣은 전체 행을 한 번에 진단해 세션에 저장한다."""
     names = table["상품명"].tolist()
@@ -536,7 +605,7 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
     else:
         markets = [{"ok": False, "error": "시장가 조회를 건너뜀"} for _ in names]
 
-    diag_rows, bundle_rows = [], []
+    diag_rows, bundle_rows, b2b_rows = [], [], []
     for (_, row), market in zip(table.iterrows(), markets):
         cost = float(row["매입가"]) if pd.notna(row["매입가"]) else None
         price = float(row["판매가"])
@@ -548,8 +617,13 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
         b.update({"상품명": row["상품명"], "판매가": price})
         bundle_rows.append(b)
 
+        g = b2b_plan(cost, price, cfg, market)
+        g.update({"상품명": row["상품명"], "판매가": price})
+        b2b_rows.append(g)
+
     st.session_state["diag"] = diag_rows
     st.session_state["bundle"] = bundle_rows
+    st.session_state["b2b"] = b2b_rows
     st.session_state["markets"] = markets
     st.session_state["analyzed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     st.session_state["ship_mode_used"] = ("배송비 포함" if include_shipping else "배송비 별도")
@@ -589,10 +663,10 @@ def render_market_detail(r: dict, m: dict | None) -> None:
             height=min(35 * (len(offers) + 1), 520),
             column_config={
                 "이미지": st.column_config.ImageColumn("이미지", width="small"),
-                "가격": st.column_config.NumberColumn(format="%d원"),
+                "가격": st.column_config.NumberColumn(format="%,d원"),
                 "배송비": st.column_config.NumberColumn(
-                    help="0원은 무료배송, 빈칸은 조건부·미표기", format="%d원"),
-                "합계(배송포함)": st.column_config.NumberColumn(format="%d원"),
+                    help="0원은 무료배송, 빈칸은 조건부·미표기", format="%,d원"),
+                "합계(배송포함)": st.column_config.NumberColumn(format="%,d원"),
                 "링크": st.column_config.LinkColumn(display_text="보기"),
             },
         )
@@ -627,7 +701,7 @@ with tab_dash:
             st.button("예시 채우기", width="stretch", on_click=_fill_example)
             if "diag" in st.session_state:
                 if st.button("결과 지우기", width="stretch"):
-                    for k in ("diag", "bundle", "markets", "analyzed_at"):
+                    for k in ("diag", "bundle", "b2b", "markets", "analyzed_at"):
                         st.session_state.pop(k, None)
                     st.rerun()
         st.caption("엑셀에서 **상품명 / 매입가 / 판매가** 세 열을 복사해 붙여넣으세요. "
@@ -686,27 +760,27 @@ with tab_dash:
                 "상품명": st.column_config.TextColumn("상품명(입력)", width="medium"),
                 "이미지": st.column_config.ImageColumn("찾은 이미지", width="small"),
                 "경쟁상품": st.column_config.TextColumn("찾은 상품명", width="large"),
-                "매입가": st.column_config.NumberColumn("매입가", format="%d원"),
-                "판매가": st.column_config.NumberColumn("판매가", format="%d원"),
-                "이익(원)": st.column_config.NumberColumn("이익", format="%d원"),
+                "매입가": st.column_config.NumberColumn("매입가", format="%,d원"),
+                "판매가": st.column_config.NumberColumn("판매가", format="%,d원"),
+                "이익(원)": st.column_config.NumberColumn("이익", format="%,d원"),
                 "마진율(%)": st.column_config.NumberColumn("마진율", format="%.1f%%"),
                 "최저가(상품)": st.column_config.NumberColumn(
-                    "최저가(상품)", format="%d원",
+                    "최저가(상품)", format="%,d원",
                     help="경쟁 상품 중 가장 싼 상품 가격 — 배송비는 별도"),
                 "최저가배송비": st.column_config.NumberColumn(
-                    "최저가 배송비", format="%d원",
+                    "최저가 배송비", format="%,d원",
                     help="0원은 무료배송, 빈칸은 조건부·미표기"),
                 "시장최저(배송포함)": st.column_config.NumberColumn(
-                    f"시장 최저({used})", format="%d원",
+                    f"시장 최저({used})", format="%,d원",
                     help="선택한 기준에서 가장 싼 매물의 가격"),
                 "시장중앙(배송포함)": st.column_config.NumberColumn(
-                    f"시장 중앙({used})", format="%d원",
+                    f"시장 중앙({used})", format="%,d원",
                     help="경쟁 상품 가격의 중앙값 — 최저가가 이상하게 싼 매물인지 판단용"),
                 "가격지수": st.column_config.NumberColumn(
                     "가격지수", format="%.2f",
                     help="우리 판매가 ÷ 시장 최저가. 1.0보다 크면 우리가 비싸다."),
                 "판정": st.column_config.TextColumn("판정", width="medium"),
-                "권장가": st.column_config.NumberColumn("권장가", format="%d원"),
+                "권장가": st.column_config.NumberColumn("권장가", format="%,d원"),
                 "판매처": st.column_config.TextColumn("최저가 판매처", width="medium"),
                 "링크": st.column_config.LinkColumn("최저가 링크", display_text="열기", width="small"),
             },
@@ -728,16 +802,47 @@ with tab_dash:
         st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')}")
 
         buf = io.BytesIO()
+        price_df = df[[
+            "상품명", "경쟁상품", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
+            "시장중앙(배송포함)", "가격지수", "판정", "권장가", "판매처", "경쟁배송비",
+            "근거", "이미지", "링크",
+        ]]
+        bundle_df = pd.DataFrame(st.session_state["bundle"])[[
+            "상품명", "판매가", "적합도", "배송비부담(%)", "추천개수", "추천 묶음가",
+            "추천 묶음 마진율(%)", "추천 근거",
+        ]]
+        b2b_df = pd.DataFrame(st.session_state.get("b2b", []))
+        b2b_sum = (b2b_df[["상품명", "적합도", "추천수량", "B2B 단가", "B2B 마진율(%)",
+                           "시장 대비(%)", "근거"]] if not b2b_df.empty else pd.DataFrame())
+        tier_df = (pd.DataFrame([{"상품명": g["상품명"], **t}
+                                for _, g in b2b_df.iterrows() for t in g["후보"]])
+                   if not b2b_df.empty else pd.DataFrame())
         with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
-            df[[
-                "상품명", "경쟁상품", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
-                "시장중앙(배송포함)", "가격지수", "판정", "권장가", "판매처", "경쟁배송비",
-                "근거", "이미지", "링크",
-            ]].to_excel(writer, index=False, sheet_name="가격진단")
-            pd.DataFrame(st.session_state["bundle"])[[
-                "상품명", "판매가", "적합도", "배송비부담(%)", "추천개수", "추천 묶음가",
-                "추천 묶음 마진율(%)", "추천 근거",
-            ]].to_excel(writer, index=False, sheet_name="묶음전략")
+            price_df.to_excel(writer, index=False, sheet_name="가격진단")
+            bundle_df.to_excel(writer, index=False, sheet_name="묶음전략")
+            if not b2b_sum.empty:
+                b2b_sum.to_excel(writer, index=False, sheet_name="B2B유통가")
+            if not tier_df.empty:
+                tier_df.to_excel(writer, index=False, sheet_name="B2B수량구간")
+
+            money = writer.book.add_format({"num_format": "#,##0"})
+
+            def _money_cols(sheet_name: str, frame: pd.DataFrame, names: list[str]) -> None:
+                ws = writer.sheets.get(sheet_name)
+                if ws is None or frame.empty:
+                    return
+                cols = list(frame.columns)
+                for name in names:
+                    if name in cols:
+                        i = cols.index(name)
+                        ws.set_column(i, i, 14, money)
+
+            _money_cols("가격진단", price_df,
+                        ["매입가", "판매가", "이익(원)", "시장최저(배송포함)",
+                         "시장중앙(배송포함)", "권장가"])
+            _money_cols("묶음전략", bundle_df, ["판매가", "추천 묶음가"])
+            _money_cols("B2B유통가", b2b_sum, ["추천수량", "B2B 단가"])
+            _money_cols("B2B수량구간", tier_df, ["수량", "개당 단가", "총액", "이익"])
         st.download_button(
             "📥 진단 결과 엑셀 다운로드",
             data=buf.getvalue(),
@@ -756,7 +861,7 @@ with tab_dash:
                 bdf[["상품명", "판매가", "배송비부담(%)", "적합도"]],
                 width="stretch", hide_index=True,
                 column_config={
-                    "판매가": st.column_config.NumberColumn("판매가", format="%d원"),
+                    "판매가": st.column_config.NumberColumn("판매가", format="%,d원"),
                     "배송비부담(%)": st.column_config.NumberColumn(
                         "배송비 부담률", format="%.1f%%",
                         help="출고 배송원가 ÷ 판매가. 높을수록 묶음으로 배송비를 한 번만 쓰는 효과가 큽니다."),
@@ -768,13 +873,50 @@ with tab_dash:
                 bdf[["상품명", "적합도", "추천개수", "추천 묶음가", "추천 묶음 마진율(%)", "추천 근거"]],
                 width="stretch", hide_index=True,
                 column_config={
-                    "추천개수": st.column_config.NumberColumn("추천 수량", format="%d개"),
-                    "추천 묶음가": st.column_config.NumberColumn("묶음 판매가", format="%d원"),
+                    "추천개수": st.column_config.NumberColumn("추천 수량", format="%,d개"),
+                    "추천 묶음가": st.column_config.NumberColumn("묶음 판매가", format="%,d원"),
                     "추천 묶음 마진율(%)": st.column_config.NumberColumn("묶음 마진율", format="%.1f%%"),
                 },
             )
             st.caption("묶음 할인 가정: 2개 −2% · 3개 −4% · 5개 −7% · 10개 −11% · 20개 −15% "
                        "(개당 단가 기준). 최소 마진을 지키고 배송비 비중이 낮을수록 높은 점수.")
+
+        with st.expander("🏢 B2B 유통가 전략", expanded=False):
+            gdf = pd.DataFrame(st.session_state.get("b2b", []))
+            if gdf.empty:
+                st.info("B2B 전략을 계산할 상품이 없습니다.")
+            else:
+                st.markdown("##### 상품별 B2B 추천 단가")
+                st.dataframe(
+                    gdf[["상품명", "적합도", "추천수량", "B2B 단가", "B2B 마진율(%)",
+                         "시장 대비(%)", "근거"]],
+                    width="stretch", hide_index=True,
+                    column_config={
+                        "추천수량": st.column_config.NumberColumn("추천 수량", format="%,d개"),
+                        "B2B 단가": st.column_config.NumberColumn("B2B 개당 단가", format="%,d원"),
+                        "B2B 마진율(%)": st.column_config.NumberColumn("마진율", format="%.1f%%"),
+                        "시장 대비(%)": st.column_config.NumberColumn(
+                            "시장 최저 대비", format="%.1f%%",
+                            help="B2B 개당 단가가 시장 최저가보다 몇 % 높은지(음수면 더 싸다)"),
+                    },
+                )
+                st.markdown("##### 수량 구간별 상세")
+                tier_rows = [{"상품명": g["상품명"], **t}
+                             for _, g in gdf.iterrows() for t in g["후보"]]
+                if tier_rows:
+                    st.dataframe(
+                        pd.DataFrame(tier_rows), width="stretch", hide_index=True,
+                        column_config={
+                            "수량": st.column_config.NumberColumn(format="%,d개"),
+                            "개당 단가": st.column_config.NumberColumn(format="%,d원"),
+                            "총액": st.column_config.NumberColumn(format="%,d원"),
+                            "이익": st.column_config.NumberColumn(format="%,d원"),
+                            "마진율(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                            "시장 대비(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                        },
+                    )
+                st.caption("B2B는 수수료 0%(직거래) · 주문당 배송 1회로 계산했습니다. "
+                           "수량 구간 10·30·50·100개, 할인 3·7·10·15%에서 시작해 최소 마진 하한을 지키도록 단가를 올렸습니다.")
     else:
         st.info("위에 상품 목록을 붙여넣고 **📊 진단 실행**을 누르면 전체 상품이 한 표로 나옵니다.")
 
