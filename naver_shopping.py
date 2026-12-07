@@ -71,6 +71,13 @@ COUNT_RE = re.compile(r"^\(?\s*[\d,]+\s*\)?$")
 # ─────────────────────────────────────────────────────────────
 # 검색어 정리 / 토큰화
 # ─────────────────────────────────────────────────────────────
+# 자사 PB 브랜드 — 상품명 앞에 붙어 있으면 경쟁 상품 검색을 막으므로 떼어내고도 조회한다
+DEFAULT_BRANDS = ("에이스하드웨어", "SEE")
+
+# 상품명 앞에 붙는 수식어 — 브랜드를 떼도 검색이 좁으면 이것까지 제거
+GENERIC_WORDS = {"더", "밝은", "고급", "프리미엄", "국산", "정품", "신형", "업그레이드", "대용량", "인기"}
+
+
 def clean_query(text: str) -> str:
     text = str(text)
     text = re.sub(r"\(.*?\)|\[.*?\]|\{.*?\}", " ", text)
@@ -78,6 +85,56 @@ def clean_query(text: str) -> str:
     text = re.sub(r"KC인증|KC|당일발송|무료배송|특가|할인|세일|신제품|국내산|정품", " ", text)
     text = re.sub(r"\s{2,}", " ", text)
     return text.strip()
+
+
+def _normalize(text: str) -> str:
+    text = str(text).replace("_", " ")
+    text = re.sub(r"[\"'“”‘’]", " ", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def query_variants(product_name: str, brands=DEFAULT_BRANDS) -> list[str]:
+    """
+    조사 우선순위: 브랜드+상품명 → 상품명(브랜드 제거) → 핵심 상품명.
+
+    자사 PB 브랜드가 상품명에 들어 있으면 그 브랜드의 판매처만 잡혀 가격 조사가
+    되지 않는다. 그래서 브랜드를 떼어낸 검색어까지 순서대로 시도한다.
+    """
+    base = _normalize(product_name)
+    variants = [clean_query(base) or base]
+
+    stripped = base
+    for brand in brands:
+        m = re.match(rf"^{re.escape(brand)}\s*[-_/]?\s*", stripped, flags=re.I)
+        if m and m.end() < len(stripped):
+            stripped = stripped[m.end():]
+            variants.append(clean_query(stripped) or stripped)
+            break
+
+    tokens = (clean_query(stripped) or stripped).split()
+    if len(tokens) >= 2:
+        variants.append(" ".join(tokens[1:]))
+        core = [t for t in tokens if t not in GENERIC_WORDS]
+        if core and core != tokens:
+            variants.append(" ".join(core))
+
+    seen, out = set(), []
+    for q in variants:
+        q = q.strip()
+        if q and q not in seen:
+            seen.add(q)
+            out.append(q)
+    return out
+
+
+def strip_brand(product_name: str, brands=DEFAULT_BRANDS) -> str:
+    """상품명 앞의 자사 PB 브랜드를 떼어낸 시장 조사용 이름."""
+    base = _normalize(product_name)
+    for brand in brands:
+        m = re.match(rf"^{re.escape(brand)}\s*[-_/]?\s*", base, flags=re.I)
+        if m and m.end() < len(base):
+            return (clean_query(base[m.end():]) or base[m.end():]).strip()
+    return clean_query(base) or base
 
 
 def tokenize(text: str) -> list[str]:
@@ -312,25 +369,31 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
     """
     organic = [o for o in offers if not o.get("is_ad")]
     tokens = tokenize(product_name)
-    need = max(1, round(len(tokens) * 0.5))
-    required_nums = [t for t in tokens if len(t) >= 2 and re.search(r"\d", t)]
+    # 상품 종류를 가리키는 한글 토큰(예: 십자등·아크용접봉)은 반드시 포함돼야 같은 상품이다.
+    # 같은 브랜드의 다른 제품(다운라이트 등)이 경쟁사로 섞이는 것을 막는다.
+    core_words = [t for t in tokens
+                  if not re.search(r"\d", t) and t not in GENERIC_WORDS and len(t) >= 2]
+    ko_words = [t for t in core_words if re.search(r"[가-힣]", t)]
+    required_nums = [t for t in tokens if re.search(r"\d", t) and len(t) >= 3]
 
     scored = []
     for o in organic:
         if any(b in o["title"] for b in BAD_WORDS):
             continue
-        sc = match_score(tokens, o["title"])
         title_up = o["title"].upper().replace(" ", "")
-        strict = all(n.replace(" ", "") in title_up for n in required_nums)
-        scored.append({**o, "score": sc, "strict": strict})
+        nums_ok = all(n.upper() in title_up for n in required_nums)
+        words_ok = all(w.upper() in title_up for w in ko_words)
+        scored.append({**o, "score": match_score(tokens, o["title"]),
+                       "strict": nums_ok and words_ok, "words_ok": words_ok})
 
     scored.sort(key=lambda x: -x["score"])
-    matched = [o for o in scored if o["score"] >= need and o["strict"]]
-    if len(matched) < 3:
-        matched = [o for o in scored if o["score"] >= need][:8] or scored[:5]
-        stage = "완화"
-    else:
+    matched = [o for o in scored if o["strict"]]
+    if matched:
         stage = "정밀"
+    else:
+        # 규격 표기가 빠진 매물은 상품 종류가 같을 때만 받아준다
+        matched = [o for o in scored if o["words_ok"]]
+        stage = "완화"
 
     if len(matched) >= 5:
         vals = sorted(_effective(o) for o in matched)
@@ -372,12 +435,43 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
     }
 
 
-def analyze(product_name: str, session: requests.Session | None = None) -> dict:
-    """상품 1건 조회 + 시장 분석."""
-    try:
-        offers = fetch_offers(clean_query(product_name) or product_name, session)
-    except Exception as e:
-        return {"ok": False, "error": str(e), "matches": [], "stage": "실패", "bundle_sizes": {}}
-    if not offers:
-        return {"ok": False, "error": "검색 결과 없음", "matches": [], "stage": "없음", "bundle_sizes": {}}
-    return rank_offers(offers, product_name)
+def analyze(product_name: str, session: requests.Session | None = None,
+            min_matches: int = 3) -> dict:
+    """
+    상품 1건 조회 + 시장 분석.
+
+    브랜드+상품명으로 결과가 부족하면 상품명만(브랜드 제거), 그다음 핵심 상품명으로
+    재검색한다. 경쟁 상품이 min_matches 이상 잡히면 거기서 멈춘다.
+    """
+    tried = []
+    best = None
+    last_error = ""
+    market_name = strip_brand(product_name) or product_name
+    for query in query_variants(product_name):
+        try:
+            offers = fetch_offers(query, session)
+        except Exception as e:
+            last_error = str(e)
+            tried.append({"query": query, "error": last_error})
+            continue
+        if not offers:
+            tried.append({"query": query, "count": 0})
+            continue
+
+        result = rank_offers(offers, market_name)
+        tried.append({"query": query, "count": len(offers),
+                      "matches": result.get("match_count", 0)})
+        result["query_used"] = query
+        result["queries_tried"] = list(tried)
+        if result.get("ok") and (best is None or
+                                 result["match_count"] > best.get("match_count", 0)):
+            best = result
+        if best and best.get("match_count", 0) >= min_matches:
+            break
+
+    if best is None:
+        return {"ok": False, "error": last_error or "검색 결과 없음", "matches": [],
+                "stage": "없음", "bundle_sizes": {}, "match_count": 0,
+                "queries_tried": tried}
+    best["queries_tried"] = tried
+    return best

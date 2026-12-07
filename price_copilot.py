@@ -667,6 +667,8 @@ with tab_dash:
                     f"**{r['상품명']}** — 경쟁 {r['경쟁사수']}건 · "
                     f"시장 최저 {r['시장최저(배송포함)'] or '-'}원 · 판정 {r['판정']}"
                 )
+                if m.get("query_used"):
+                    st.caption(f"조사 검색어: {m['query_used']}")
                 if r.get("링크"):
                     st.markdown(f"[최저가 상품 보기]({r['링크']})")
                 if m.get("ok") and m.get("matches"):
