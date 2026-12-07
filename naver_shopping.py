@@ -34,6 +34,7 @@ HEADERS = {
 }
 
 BASE = "https://m.search.naver.com/search.naver"
+DESKTOP_BASE = "https://search.naver.com/search.naver"
 
 BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만"]
 
@@ -55,7 +56,7 @@ SKIP_LINES = {
     "색상", "N 배송", "네이버쇼핑", "쿠팡 특가 바로가기", "리뷰", "원", "%", "할인",
     "배송비", "판매가", "정가", "즉시할인", "카드할인", "쿠폰", "무료",
     "판매처", "상품명", "상품정보", "최저가", "쇼핑몰", "배송", "최저",
-    "구매", "포인트", "적립", "네이버플러스", "스토어", "착불",
+    "구매", "포인트", "적립", "네이버플러스", "스토어", "착불", "찜", "찜하기",
 }
 TITLE_NOISE = ("할인 전 판매가", "판매가", "최저가", "무료배송!", "구매", "리뷰", "광고", "최저")
 
@@ -274,13 +275,30 @@ def parse_offers(html: str) -> list[dict]:
 # 조회
 # ─────────────────────────────────────────────────────────────
 def fetch_offers(keyword: str, session: requests.Session | None = None) -> list[dict]:
-    """키워드로 네이버 모바일 쇼핑 리스트를 조회해 상품 목록을 반환."""
+    """
+    키워드로 네이버 쇼핑 상품 목록을 반환.
+
+    모바일 검색(m_shp)을 먼저 시도하고, 서버 IP 차단(403) 등으로 결과가 없으면
+    데스크톱 쇼핑 검색(where=shopping)으로 자동 폴백한다. 두 페이지의 카드 구조는 같다.
+    """
     s = session or requests.Session()
-    res = s.get(BASE, params={"where": "m_shp", "query": keyword}, headers=HEADERS, timeout=15)
-    if res.status_code != 200:
-        raise RuntimeError(f"네이버 응답 {res.status_code}")
-    res.encoding = "utf-8"
-    return parse_offers(res.text)
+    errors = []
+    for base, where in ((BASE, "m_shp"), (DESKTOP_BASE, "shopping")):
+        try:
+            res = s.get(base, params={"where": where, "query": keyword},
+                        headers=HEADERS, timeout=15)
+        except Exception as e:
+            errors.append(f"{where}: {type(e).__name__}")
+            continue
+        if res.status_code != 200:
+            errors.append(f"{where}: HTTP {res.status_code}")
+            continue
+        res.encoding = "utf-8"
+        offers = parse_offers(res.text)
+        if offers:
+            return offers
+        errors.append(f"{where}: 결과 없음")
+    raise RuntimeError("네이버 조회 실패(" + ", ".join(errors) + ")")
 
 
 def _effective(offer: dict) -> int:
