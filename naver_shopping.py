@@ -36,7 +36,8 @@ HEADERS = {
 BASE = "https://m.search.naver.com/search.naver"
 DESKTOP_BASE = "https://search.naver.com/search.naver"
 
-BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만"]
+BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만",
+             "부품", "호환", "리필", "커버만", "소켓만"]
 
 STOPWORDS = {"EA", "PCS", "SET", "NEW", "THE", "FOR", "ON", "AT", "AND", "OR", "OF", "TO", "IN"}
 
@@ -142,6 +143,38 @@ def tokenize(text: str) -> list[str]:
     patterns = re.findall(r"\d+[A-Z]+|[A-Z]+\d+|\d+\.\d+|\d{2,}", body)
     words = re.findall(r"[가-힣]{2,}|[A-Z]{2,}", body)
     return [t for t in dict.fromkeys(patterns + words) if t not in STOPWORDS]
+
+
+# 규격(용량·전력·치수) — 상품명과 제목의 규격이 다르면 다른 상품으로 본다
+SPEC_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(kg|g|watt|w|mm|cm|ml|mah|v|a|t|인치|개|장|매|롤|박스|box|l)(?![a-z0-9])",
+    re.I)
+DIAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:Ø|ø|Φ|파이)")
+UNIT_ALIASES = {"watt": "w", "매": "장", "box": "박스"}
+
+
+def _num(v: str) -> str:
+    return f"{float(v):g}"
+
+
+def spec_signature(text: str) -> tuple[set[tuple[str, str]], set[str]]:
+    """'60W', '20kg', '100장' 같은 (값, 단위)와 '3.2Ø' 같은 지름을 뽑는다."""
+    t = str(text)
+    specs = {(_num(n), UNIT_ALIASES.get(u.lower(), u.lower()))
+             for n, u in SPEC_RE.findall(t)}
+    diams = {_num(n) for n in DIAM_RE.findall(t)}
+    return specs, diams
+
+
+def _title_words(title: str) -> list[str]:
+    return re.findall(r"[가-힣]{2,}", title)
+
+
+def _word_ok(word: str, title: str) -> bool:
+    """'아크용접봉'과 '용접봉'처럼 합성어·띄어쓰기만 다른 경우도 같은 단어로 본다."""
+    if word.upper() in title.upper().replace(" ", ""):
+        return True
+    return any(tok in word for tok in _title_words(title))
 
 
 def match_score(tokens: list[str], title: str) -> int:
@@ -376,15 +409,21 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
     ko_words = [t for t in core_words if re.search(r"[가-힣]", t)]
     required_nums = [t for t in tokens if re.search(r"\d", t) and len(t) >= 3]
 
+    need_specs, need_diams = spec_signature(product_name)
+
     scored = []
     for o in organic:
         if any(b in o["title"] for b in BAD_WORDS):
             continue
         title_up = o["title"].upper().replace(" ", "")
         nums_ok = all(n.upper() in title_up for n in required_nums)
-        words_ok = all(w.upper() in title_up for w in ko_words)
+        words_ok = all(_word_ok(w, o["title"]) for w in ko_words)
+        offer_specs, _ = spec_signature(o["title"])
+        specs_ok = (need_specs.issubset(offer_specs)
+                    and all(d in title_up for d in need_diams))
         scored.append({**o, "score": match_score(tokens, o["title"]),
-                       "strict": nums_ok and words_ok, "words_ok": words_ok})
+                       "strict": nums_ok and words_ok and specs_ok,
+                       "words_ok": words_ok})
 
     scored.sort(key=lambda x: -x["score"])
     matched = [o for o in scored if o["strict"]]

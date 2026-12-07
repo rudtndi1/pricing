@@ -135,6 +135,11 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         "판정": "",
         "권장가": None,
         "근거": "",
+        "이미지": "",
+        "링크": "",
+        "최저가(상품)": None,
+        "최저가배송비": None,
+        "매칭": "",
     }
 
     if market.get("ok"):
@@ -145,7 +150,11 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         cheap = market["cheapest"]
         out["판매처"] = cheap["mall"] or "-"
         out["경쟁배송비"] = "무료" if (cheap["shipping"] or 0) == 0 else f"{cheap['shipping']:,}원"
-        out["링크"] = cheap["link"]
+        out["이미지"] = cheap.get("image") or ""
+        out["링크"] = cheap.get("link") or cheap.get("search_link") or ""
+        out["최저가(상품)"] = cheap["price"]
+        out["최저가배송비"] = cheap["shipping"]
+        out["매칭"] = market.get("stage") or ""
         index = price / low if low else None
         out["가격지수"] = round(index, 3) if index else None
 
@@ -552,6 +561,51 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
     st.session_state["analyzed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+def render_market_detail(r: dict, m: dict | None) -> None:
+    """선택한 행의 경쟁사 상세."""
+    st.markdown(f"#### 🏷️ {r['상품명']}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("시장 최저(배송포함)", f"{r['시장최저(배송포함)']:,}원" if r["시장최저(배송포함)"] else "-")
+    c2.metric("시장 중앙(배송포함)", f"{r['시장중앙(배송포함)']:,}원" if r["시장중앙(배송포함)"] else "-")
+    c3.metric("경쟁 상품", f"{r['경쟁사수']}건")
+    c4.metric("우리 판매가", f"{int(r['판매가']):,}원")
+
+    if r.get("이미지"):
+        st.image(r["이미지"], width=150)
+    st.markdown(f"최저가 판매처: **{r['판매처'] or '-'}** · 배송비 {r['경쟁배송비'] or '-'}")
+    if r.get("링크"):
+        st.link_button("최저가 상품 열기", r["링크"])
+    if m and m.get("query_used"):
+        stage = m.get("stage") or ""
+        st.caption(f"조사 검색어: {m['query_used']} · 매칭 {stage} · 경쟁 상품 {m.get('match_count', 0)}건")
+
+    if m and m.get("ok") and m.get("matches"):
+        offers = pd.DataFrame([{
+            "이미지": o.get("image") or "",
+            "상품명": o["title"],
+            "판매처": o["mall"] or "-",
+            "가격": o["price"],
+            "배송비": o["shipping"],
+            "합계(배송포함)": o["price"] + (o["shipping"] or 0),
+            "링크": o.get("link") or o.get("search_link") or "",
+        } for o in m["matches"][:15]]).sort_values("합계(배송포함)")
+        st.dataframe(
+            offers, width="stretch", hide_index=True,
+            height=min(35 * (len(offers) + 1), 520),
+            column_config={
+                "이미지": st.column_config.ImageColumn("이미지", width="small"),
+                "가격": st.column_config.NumberColumn(format="%d원"),
+                "배송비": st.column_config.NumberColumn(
+                    help="0원은 무료배송, 빈칸은 조건부·미표기", format="%d원"),
+                "합계(배송포함)": st.column_config.NumberColumn(format="%d원"),
+                "링크": st.column_config.LinkColumn(display_text="보기"),
+            },
+        )
+    else:
+        st.caption("경쟁 상품 목록을 가져오지 못했습니다. 상품명을 더 구체적으로 입력해 보세요.")
+    st.caption(r["근거"])
+
+
 tab_dash, tab_search, tab_fav = st.tabs(["📊 대시보드", "🔎 상품 검색", "⭐ 관심 상품"])
 
 with tab_dash:
@@ -611,31 +665,58 @@ with tab_dash:
 
         df = pd.DataFrame(rows)
         show = df[[
-            "상품명", "매입가", "판매가", "이익(원)", "마진율(%)",
-            "시장최저(배송포함)", "가격지수", "판정", "권장가", "판매처",
+            "이미지", "상품명", "매입가", "판매가", "이익(원)", "마진율(%)",
+            "최저가(상품)", "최저가배송비", "시장최저(배송포함)", "시장중앙(배송포함)",
+            "가격지수", "판정", "권장가", "판매처", "링크",
         ]].copy()
-        st.dataframe(
+        event = st.dataframe(
             show,
             width="stretch",
             hide_index=True,
             height=min(38 * (len(show) + 1) + 12, 960),
+            on_select="rerun",
+            selection_mode="single-row",
+            key="diag_table",
             column_config={
+                "이미지": st.column_config.ImageColumn("이미지", width="small"),
                 "상품명": st.column_config.TextColumn("상품명", width="large"),
                 "매입가": st.column_config.NumberColumn("매입가", format="%d원"),
                 "판매가": st.column_config.NumberColumn("판매가", format="%d원"),
                 "이익(원)": st.column_config.NumberColumn("이익", format="%d원"),
                 "마진율(%)": st.column_config.NumberColumn("마진율", format="%.1f%%"),
+                "최저가(상품)": st.column_config.NumberColumn(
+                    "최저가(상품)", format="%d원",
+                    help="경쟁 상품 중 가장 싼 상품 가격 — 배송비는 별도"),
+                "최저가배송비": st.column_config.NumberColumn(
+                    "최저가 배송비", format="%d원",
+                    help="0원은 무료배송, 빈칸은 조건부·미표기"),
                 "시장최저(배송포함)": st.column_config.NumberColumn(
                     "시장 최저(배송포함)", format="%d원",
-                    help="같은 상품으로 검색된 네이버 판매처 중 배송비 포함 최저가"),
+                    help="상품 가격 + 배송비가 가장 싼 매물의 합계"),
+                "시장중앙(배송포함)": st.column_config.NumberColumn(
+                    "시장 중앙(배송포함)", format="%d원",
+                    help="경쟁 상품 가격의 중앙값 — 최저가가 이상하게 싼 매물인지 판단용"),
                 "가격지수": st.column_config.NumberColumn(
                     "가격지수", format="%.2f",
                     help="우리 판매가 ÷ 시장 최저가. 1.0보다 크면 우리가 비싸다."),
                 "판정": st.column_config.TextColumn("판정", width="medium"),
                 "권장가": st.column_config.NumberColumn("권장가", format="%d원"),
                 "판매처": st.column_config.TextColumn("최저가 판매처", width="medium"),
+                "링크": st.column_config.LinkColumn("최저가 링크", display_text="열기", width="small"),
             },
         )
+        selected = []
+        try:
+            selected = list(event["selection"]["rows"])
+        except (KeyError, TypeError, AttributeError):
+            selected = []
+        if selected and 0 <= selected[0] < len(rows):
+            idx = selected[0]
+            markets = st.session_state.get("markets") or []
+            with st.container(border=True):
+                render_market_detail(rows[idx], markets[idx] if idx < len(markets) else None)
+        else:
+            st.caption("표의 행을 클릭하면 그 상품의 경쟁사 상세가 아래에 나타납니다.")
         st.caption(
             f"기준: 목표 마진 {target_margin*100:.0f}% · 최소 마진 {min_margin*100:.0f}% · "
             f"수수료 {fee_rate*100:.1f}% · 출고배송 {ship_cost:,}원 · "
@@ -647,7 +728,7 @@ with tab_dash:
             df[[
                 "상품명", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
                 "시장중앙(배송포함)", "가격지수", "판정", "권장가", "판매처", "경쟁배송비",
-                "근거", "링크",
+                "근거", "이미지", "링크",
             ]].to_excel(writer, index=False, sheet_name="가격진단")
             pd.DataFrame(st.session_state["bundle"])[[
                 "상품명", "판매가", "적합도", "배송비부담(%)", "추천개수", "추천 묶음가",
@@ -659,43 +740,6 @@ with tab_dash:
             file_name=f"가격진단_{datetime.now():%Y%m%d_%H%M}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-
-        with st.expander(f"🏷️ 경쟁사 상세 ({len(rows)}개 상품)", expanded=False):
-            markets = st.session_state.get("markets", [])
-            for r, m in zip(rows, markets):
-                st.markdown(
-                    f"**{r['상품명']}** — 경쟁 {r['경쟁사수']}건 · "
-                    f"시장 최저 {r['시장최저(배송포함)'] or '-'}원 · 판정 {r['판정']}"
-                )
-                if m.get("query_used"):
-                    st.caption(f"조사 검색어: {m['query_used']}")
-                if r.get("링크"):
-                    st.markdown(f"[최저가 상품 보기]({r['링크']})")
-                if m.get("ok") and m.get("matches"):
-                    offers = pd.DataFrame([{
-                        "이미지": o.get("image") or "",
-                        "상품명": o["title"],
-                        "판매처": o["mall"] or "-",
-                        "가격": o["price"],
-                        "배송비": o["shipping"],
-                        "합계(배송포함)": o["price"] + (o["shipping"] or 0),
-                        "링크": o.get("link") or o.get("search_link") or "",
-                    } for o in m["matches"][:15]]).sort_values("합계(배송포함)")
-                    st.dataframe(
-                        offers, width="stretch", hide_index=True,
-                        column_config={
-                            "이미지": st.column_config.ImageColumn("이미지", width="small"),
-                            "가격": st.column_config.NumberColumn(format="%d원"),
-                            "배송비": st.column_config.NumberColumn(
-                                help="0원은 무료배송, 빈칸은 조건부·미표기", format="%d원"),
-                            "합계(배송포함)": st.column_config.NumberColumn(format="%d원"),
-                            "링크": st.column_config.LinkColumn(display_text="보기"),
-                        },
-                    )
-                else:
-                    st.caption("경쟁 상품 목록을 가져오지 못했습니다. 상품명을 더 구체적으로 입력해 보세요.")
-                st.caption(r["근거"])
-                st.divider()
 
         with st.expander("📦 묶음 판매 전략", expanded=False):
             bdf = pd.DataFrame(st.session_state["bundle"])
