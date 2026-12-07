@@ -149,6 +149,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         "최저가배송비": None,
         "매칭": "",
         "기준": basis,
+        "경쟁상품": "",
     }
 
     if market.get("ok"):
@@ -163,6 +164,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         out["링크"] = cheap.get("link") or cheap.get("search_link") or ""
         out["최저가(상품)"] = cheap["price"]
         out["최저가배송비"] = cheap["shipping"]
+        out["경쟁상품"] = cheap["title"]
         out["매칭"] = market.get("stage") or ""
         index = price / low if low else None
         out["가격지수"] = round(index, 3) if index else None
@@ -668,7 +670,7 @@ with tab_dash:
         used = st.session_state.get("ship_mode_used", "배송비 포함")
         df = pd.DataFrame(rows)
         show = df[[
-            "이미지", "상품명", "매입가", "판매가", "이익(원)", "마진율(%)",
+            "상품명", "이미지", "경쟁상품", "매입가", "판매가", "이익(원)", "마진율(%)",
             "최저가(상품)", "최저가배송비", "시장최저(배송포함)", "시장중앙(배송포함)",
             "가격지수", "판정", "권장가", "판매처", "링크",
         ]].copy()
@@ -681,8 +683,9 @@ with tab_dash:
             selection_mode="single-row",
             key="diag_table",
             column_config={
-                "이미지": st.column_config.ImageColumn("이미지", width="small"),
-                "상품명": st.column_config.TextColumn("상품명", width="large"),
+                "상품명": st.column_config.TextColumn("상품명(입력)", width="medium"),
+                "이미지": st.column_config.ImageColumn("찾은 이미지", width="small"),
+                "경쟁상품": st.column_config.TextColumn("찾은 상품명", width="large"),
                 "매입가": st.column_config.NumberColumn("매입가", format="%d원"),
                 "판매가": st.column_config.NumberColumn("판매가", format="%d원"),
                 "이익(원)": st.column_config.NumberColumn("이익", format="%d원"),
@@ -727,7 +730,7 @@ with tab_dash:
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
             df[[
-                "상품명", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
+                "상품명", "경쟁상품", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
                 "시장중앙(배송포함)", "가격지수", "판정", "권장가", "판매처", "경쟁배송비",
                 "근거", "이미지", "링크",
             ]].to_excel(writer, index=False, sheet_name="가격진단")

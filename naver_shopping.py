@@ -37,7 +37,7 @@ BASE = "https://m.search.naver.com/search.naver"
 DESKTOP_BASE = "https://search.naver.com/search.naver"
 
 BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만",
-             "부품", "호환", "리필", "커버만", "소켓만"]
+             "부품", "호환", "리필", "커버만", "소켓만", "파레트", "팔레트"]
 
 STOPWORDS = {"EA", "PCS", "SET", "NEW", "THE", "FOR", "ON", "AT", "AND", "OR", "OF", "TO", "IN"}
 
@@ -175,6 +175,26 @@ def _word_ok(word: str, title: str) -> bool:
     if word.upper() in title.upper().replace(" ", ""):
         return True
     return any(tok in word for tok in _title_words(title))
+
+
+# 수량·중량은 표기가 없으면 다른 상품으로 본다 (1개짜리 낱개 매물 제외)
+QTY_UNITS = {"kg", "g", "개", "장", "롤", "박스", "l", "ml"}
+
+
+def specs_compatible(name_specs: set[tuple[str, str]],
+                     title_specs: set[tuple[str, str]]) -> bool:
+    """
+    규격 비교: 같은 단위에 다른 값이 적혀 있으면 다른 상품,
+    수량·중량이 통째로 빠져 있으면 다른 상품, 규격(전력·직경) 표기 생략은 허용.
+    """
+    for num, unit in name_specs:
+        values = {n for n, u in title_specs if u == unit}
+        if num in values:
+            continue
+        if not values and unit not in QTY_UNITS:
+            continue
+        return False
+    return True
 
 
 def match_score(tokens: list[str], title: str) -> int:
@@ -408,28 +428,25 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
     core_words = [t for t in tokens
                   if not re.search(r"\d", t) and t not in GENERIC_WORDS and len(t) >= 2]
     ko_words = [t for t in core_words if re.search(r"[가-힣]", t)]
-    required_nums = [t for t in tokens if re.search(r"\d", t) and len(t) >= 3]
 
     need_specs, need_diams = spec_signature(product_name)
+    need_specs = set(need_specs) | {(d, "mm") for d in need_diams}
 
     scored = []
     for o in organic:
         if any(b in o["title"] for b in BAD_WORDS):
             continue
-        title_up = o["title"].upper().replace(" ", "")
-        nums_ok = all(n.upper() in title_up for n in required_nums)
         words_ok = all(_word_ok(w, o["title"]) for w in ko_words)
         offer_specs, _ = spec_signature(o["title"])
-        specs_ok = (need_specs.issubset(offer_specs)
-                    and all(d in title_up for d in need_diams))
         scored.append({**o, "score": match_score(tokens, o["title"]),
-                       "strict": nums_ok and words_ok and specs_ok,
-                       "words_ok": words_ok})
+                       "strict": words_ok and specs_compatible(need_specs, offer_specs),
+                       "words_ok": words_ok,
+                       "spec_full": need_specs.issubset(offer_specs)})
 
     scored.sort(key=lambda x: -x["score"])
     matched = [o for o in scored if o["strict"]]
     if matched:
-        stage = "정밀"
+        stage = "정밀" if all(o["spec_full"] for o in matched) else "준정밀"
     else:
         # 규격 표기가 빠진 매물은 상품 종류가 같을 때만 받아준다
         matched = [o for o in scored if o["words_ok"]]
