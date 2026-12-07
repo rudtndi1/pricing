@@ -1,0 +1,561 @@
+"""
+가격·묶음 판매 코파일럿 (Streamlit)
+
+입력: 상품명 / 매입가 / 판매가 를 엑셀에서 복사해 그대로 붙여넣기
+출력: 네이버 최저가·판매처·배송비·링크, 가격 적정성 판단(인상/유지/인하),
+      상품별 묶음(세트) 판매 추천 수량과 묶음 판매가
+
+실행: py -3 -m streamlit run price_copilot.py
+"""
+import io
+import math
+import re
+from datetime import datetime
+
+import pandas as pd
+import requests
+import streamlit as st
+
+import naver_shopping as ns
+
+st.set_page_config(page_title="가격·묶음 판매 코파일럿", page_icon="💰", layout="wide")
+
+BUNDLE_SIZES = [2, 3, 5, 10, 20]
+BUNDLE_DISCOUNT = {2: 0.02, 3: 0.04, 5: 0.07, 10: 0.11, 20: 0.15}
+MAX_BUNDLE_ORDER = 500_000  # 묶음 객단가 상한(원)
+
+EXAMPLE = """상품명\t매입가\t판매가
+한일 시멘트 미장용 레미탈 40kg\t16800\t21400
+PP마대 40kg 100장\t11800\t16500
+실링팬 천장형 인테리어\t78000\t99000
+석고보드 9.5T\t4200\t5200"""
+
+
+# ══════════════════════════════════════════════════════════
+# 1. 붙여넣기 파싱
+# ══════════════════════════════════════════════════════════
+def _to_number(cell: str):
+    s = str(cell).strip().replace("원", "").replace("₩", "").replace(" ", "")
+    s = s.replace(",", "")
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        return float(s)
+    return None
+
+
+def _split_line(line: str) -> list[str]:
+    if "\t" in line:
+        return [c.strip() for c in line.split("\t")]
+    if ";" in line:
+        return [c.strip() for c in line.split(";")]
+    if "|" in line:
+        return [c.strip() for c in line.split("|")]
+    if re.search(r"\s{2,}", line):
+        return [c.strip() for c in re.split(r"\s{2,}", line)]
+    if "," in line:
+        parts = [c.strip() for c in line.split(",")]
+        merged, i = [], 0
+        while i < len(parts):
+            cell = parts[i]
+            # "4,200" 처럼 천 단위 콤마가 분리된 경우 다시 붙임
+            while (i + 1 < len(parts) and re.fullmatch(r"\d{1,3}", cell)
+                   and re.fullmatch(r"\d{3}", parts[i + 1])):
+                i += 1
+                cell = f"{cell},{parts[i]}"
+            merged.append(cell)
+            i += 1
+        if len(merged) >= 3:
+            return merged
+    return [line.strip()]
+
+
+def parse_paste(text: str) -> pd.DataFrame:
+    """상품명/매입가/판매가 붙여넣기 → DataFrame. 헤더·빈 줄·오류 행은 건너뜀."""
+    rows = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        cells = [c for c in _split_line(line) if c != ""]
+        if not cells:
+            continue
+        nums = [(i, _to_number(c)) for i, c in enumerate(cells)]
+        nums = [(i, v) for i, v in nums if v is not None]
+        name_cells = [c for i, c in enumerate(cells) if all(i != ni for ni, _ in nums)]
+        name = " ".join(name_cells).strip()
+        if not name or not nums:
+            continue  # 헤더 행 또는 숫자 없는 행
+        if len(nums) >= 2:
+            cost, price = nums[0][1], nums[1][1]
+        else:
+            cost, price = None, nums[0][1]
+        rows.append({"상품명": name, "매입가": cost, "판매가": price})
+    return pd.DataFrame(rows, columns=["상품명", "매입가", "판매가"])
+
+
+# ══════════════════════════════════════════════════════════
+# 2. 가격 진단
+# ══════════════════════════════════════════════════════════
+def _round100(x: float) -> int:
+    return int(round(x / 100.0) * 100)
+
+
+def _ceil100(x: float) -> int:
+    return int(math.ceil(x / 100.0) * 100)
+
+
+def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
+    fee_rate = cfg["fee_rate"]
+    ship = cfg["ship_cost"]
+    pack = cfg["packing"]
+    cust_ship = cfg["cust_ship"]
+    min_m = cfg["min_margin"]
+    target_m = cfg["target_margin"]
+    has_cost = cost is not None
+
+    profit = price * (1 - fee_rate) + cust_ship - cost - ship - pack if has_cost else None
+    margin = (profit / price) if (has_cost and price > 0) else None
+    denom = 1 - fee_rate - min_m
+    floor = ((cost + ship + pack - cust_ship) / denom) if (has_cost and denom > 0) else None
+
+    out = {
+        "이익(원)": int(round(profit)) if has_cost else None,
+        "마진율(%)": round(margin * 100, 1) if has_cost else None,
+        "마진하한가": int(_ceil100(floor)) if floor and floor > 0 else None,
+        "시장최저(배송포함)": None,
+        "시장중앙(배송포함)": None,
+        "경쟁사수": 0,
+        "판매처": "",
+        "경쟁배송비": "",
+        "가격지수": None,
+        "판정": "",
+        "권장가": None,
+        "근거": "",
+    }
+
+    if market.get("ok"):
+        low, mid = market["low_eff"], market["median_eff"]
+        out["시장최저(배송포함)"] = low
+        out["시장중앙(배송포함)"] = mid
+        out["경쟁사수"] = market["match_count"]
+        cheap = market["cheapest"]
+        out["판매처"] = cheap["mall"] or "-"
+        out["경쟁배송비"] = "무료" if (cheap["shipping"] or 0) == 0 else f"{cheap['shipping']:,}원"
+        out["링크"] = cheap["link"]
+        index = price / low if low else None
+        out["가격지수"] = round(index, 3) if index else None
+
+        upper = low * 1.03
+        rec = min(max(price, floor or 0), upper)
+        if index < 0.95:                      # 우리가 시장보다 싸다 → 올릴 여지
+            rec = max(rec, min(mid, upper))
+        elif index > 1.10:                    # 우리가 시장보다 비싸다 → 시장가로
+            rec = min(rec, max(low, floor or 0))
+        rec = max(_round100(rec), int(_ceil100(floor)) if floor else 0)
+        out["권장가"] = rec
+
+        gap = (price / low - 1) * 100
+        if not has_cost:
+            if index > 1.10:
+                out["판정"] = "🟠 인하 검토"
+            elif index < 0.95:
+                out["판정"] = "🔵 인상 여력"
+            else:
+                out["판정"] = "🟢 적정"
+        elif profit <= 0:
+            out["판정"] = "🔴 손실"
+        elif margin < min_m:
+            out["판정"] = "🔴 마진 미달"
+        elif rec >= price * 1.03:
+            out["판정"] = "🔵 인상 여력"
+        elif rec <= price * 0.97:
+            out["판정"] = "🟠 인하 검토"
+        else:
+            out["판정"] = "🟢 적정"
+
+        bits = [f"시장 최저 {low:,}원(배송포함) 대비 {gap:+.1f}%"]
+        if not has_cost:
+            bits.append("매입가 미입력 — 마진 판단 제외")
+        else:
+            if floor and floor > upper:
+                bits.append("마진을 지키려면 시장 최저가보다 비싸야 함 → 원가 인하/묶음 판매 필요")
+            if margin < target_m:
+                bits.append(f"마진율 {margin*100:.1f}%로 목표 {target_m*100:.0f}% 미달")
+        out["근거"] = " / ".join(bits)
+    else:
+        # 시장 조회 실패 → 마진 기준으로만 판단
+        rec = int(max(_ceil100(floor), price)) if floor else int(price)
+        out["권장가"] = rec
+        if not has_cost:
+            out["판정"] = "🟡 매입가 입력 필요"
+        elif profit <= 0:
+            out["판정"] = "🔴 손실"
+        elif margin < min_m:
+            out["판정"] = "🔴 마진 미달"
+        else:
+            out["판정"] = "🟢 유지(마진 기준)"
+        out["근거"] = (market.get("error") or "네이버 조회 결과 없음") + \
+                      (" / 매입가 미입력" if not has_cost else "")
+        out["링크"] = ""
+    return out
+
+
+# ══════════════════════════════════════════════════════════
+# 3. 묶음 판매 전략
+# ══════════════════════════════════════════════════════════
+def bundle_plan(cost, price: float, cfg: dict, market: dict) -> dict:
+    fee_rate = cfg["fee_rate"]
+    ship = cfg["ship_cost"]
+    pack = cfg["packing"]
+    cust_ship = cfg["cust_ship"]
+    min_m = cfg["min_margin"]
+    target_m = cfg["target_margin"]
+
+    if cost is None:
+        return {
+            "적합도": "🟡 매입가 필요", "배송비부담(%)": round(ship / price * 100, 1) if price else 0,
+            "추천개수": None, "추천 묶음가": None, "추천 묶음 마진율(%)": None,
+            "추천 근거": "매입가를 입력해야 묶음 수익성을 계산할 수 있습니다.",
+            "후보": [], "경쟁묶음": market.get("bundle_sizes", {}) if market.get("ok") else {},
+        }
+
+    unit_profit = price * (1 - fee_rate) + cust_ship - cost - ship - pack
+    ship_burden = ship / price if price > 0 else 1.0
+    market_sizes = market.get("bundle_sizes", {}) if market.get("ok") else {}
+
+    candidates = []
+    for n in BUNDLE_SIZES:
+        if n * price > MAX_BUNDLE_ORDER:
+            continue
+        bprice = _round100(price * n * (1 - BUNDLE_DISCOUNT[n]))
+        bprofit = bprice * (1 - fee_rate) + cust_ship - cost * n - ship - pack
+        bmargin = bprofit / bprice if bprice else 0
+        ship_ratio = ship / bprice if bprice else 1
+        gain = ((bprofit / (unit_profit * n)) - 1) * 100 if unit_profit > 0 else None
+        candidates.append({
+            "개수": n,
+            "묶음 판매가": bprice,
+            "개당 실질가": int(round(bprice / n)),
+            "묶음 이익": int(round(bprofit)),
+            "묶음 마진율(%)": round(bmargin * 100, 1),
+            "배송비 비중(%)": round(ship_ratio * 100, 1),
+            "개별대비 이익증가(%)": None if gain is None else round(gain, 1),
+            "경쟁사 존재": "O" if n in market_sizes else "",
+        })
+
+    eligible = [c for c in candidates
+                if c["묶음 이익"] > 0 and c["묶음 마진율(%)"] >= min_m * 100]
+
+    best = None
+    if eligible:
+        def score(c):
+            m = min(1.0, max(0.0, (c["묶음 마진율(%)"] / 100 - min_m) /
+                             max(target_m - min_m, 0.05)))
+            s = 1 - min(1.0, c["배송비 비중(%)"] / 6.0)
+            g = min(1.0, max(0.0, (c["개별대비 이익증가(%)"] or 0) / 100))
+            k = 1.0 if c["경쟁사 존재"] else 0.0
+            size_pref = 1 - min(1.0, (c["개수"] - 2) / 18) * 0.3
+            return (0.40 * m + 0.25 * s + 0.20 * g + 0.10 * k + 0.05 * size_pref)
+
+        best = max(eligible, key=lambda c: (score(c), -c["개수"]))
+
+    if price <= 10_000 or ship_burden >= 0.15:
+        fit = "✅ 묶음 추천"
+    elif ship_burden >= 0.08:
+        fit = "🟡 묶음 검토"
+    else:
+        fit = "⚪ 우선순위 낮음"
+    if not eligible:
+        fit = "⛔ 부적합"
+
+    return {
+        "적합도": fit,
+        "배송비부담(%)": round(ship_burden * 100, 1),
+        "추천개수": best["개수"] if best else None,
+        "추천 묶음가": best["묶음 판매가"] if best else None,
+        "추천 묶음 마진율(%)": best["묶음 마진율(%)"] if best else None,
+        "추천 근거": (
+            f"{best['개수']}개 묶음 · 개당 {best['개당 실질가']:,}원 · "
+            f"배송비 비중 {best['배송비 비중(%)']:.1f}% · "
+            + (f"개별판매 대비 이익 {best['개별대비 이익증가(%)']:+.1f}%"
+               if best["개별대비 이익증가(%)"] is not None else "이익 비교 불가")
+            + (" · 경쟁사 동일 구성 있음" if best["경쟁사 존재"] else "")
+        ) if best else "마진 기준을 만족하는 묶음 구성이 없음 (묶음 할인폭 축소 또는 원가 인하 필요)",
+        "후보": candidates,
+        "경쟁묶음": market_sizes,
+    }
+
+
+# ══════════════════════════════════════════════════════════
+# 4. 조회 캐시
+# ══════════════════════════════════════════════════════════
+@st.cache_resource
+def get_session() -> requests.Session:
+    return requests.Session()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def lookup(name: str, _session) -> dict:
+    return ns.analyze(name, _session)
+
+
+# ══════════════════════════════════════════════════════════
+# 5. 화면
+# ══════════════════════════════════════════════════════════
+st.title("💰 가격·묶음 판매 코파일럿")
+st.caption("상품명·매입가·판매가를 붙여넣으면 네이버 최저가와 비교해 가격과 묶음 구성을 판단합니다.")
+
+with st.sidebar:
+    st.header("⚙️ 판단 기준")
+    target_margin = st.slider("목표 마진율 (%)", 5, 60, 25) / 100
+    min_margin = st.slider("최소 허용 마진율 (%)", 0, 40, 15) / 100
+    fee_rate = st.slider("판매 수수료율 (%)", 0.0, 20.0, 0.0, 0.1) / 100
+
+    st.divider()
+    st.header("🚚 배송·포장")
+    cust_ship = st.number_input("고객 부과 배송비 (원)", 0, 100_000, 0, 500)
+    ship_cost = st.number_input("출고 배송원가 (원)", 0, 100_000, 3_000, 500,
+                                help="한 주문을 보낼 때 우리가 실제로 부담하는 배송비")
+    packing = st.number_input("포장·부자재비 (원)", 0, 100_000, 0, 500)
+
+    st.divider()
+    with st.expander("📡 데이터 출처 / 팀 공유"):
+        st.markdown(
+            "- 가격 데이터: **네이버 모바일 쇼핑 리스트** (일반 요청으로 조회)\n"
+            "- 네이버 쇼핑 검색 API는 2026-07-31 종료되어 사용할 수 없습니다.\n"
+            "- 쇼핑 사이트 직접 접속은 봇 차단(418)이므로, 쇼핑 카드가 포함된 "
+            "검색 결과 페이지를 읽습니다.\n"
+            "- 결과는 조회 시점 기준이며 **최대 20여 건**의 표본입니다.\n\n"
+            "**팀 공유**\n"
+            "`run.bat` 실행 → 브라우저가 열립니다. "
+            "같은 사내망에서 쓰려면 `--server.address 0.0.0.0` 으로 실행하고 "
+            "`http://내PC아이피:8501` 을 공유하세요."
+        )
+
+tab_input, tab_price, tab_bundle, tab_comp = st.tabs(
+    ["① 입력", "② 가격 진단", "③ 묶음 전략", "④ 경쟁사 상세"]
+)
+
+with tab_input:
+    col_l, col_r = st.columns([4, 1])
+    with col_l:
+        raw = st.text_area(
+            "상품명 · 매입가 · 판매가 (엑셀에서 복사해 그대로 붙여넣기)",
+            height=220,
+            placeholder="상품명\t매입가\t판매가\n한일 시멘트 40kg\t16800\t21400",
+            key="raw_input",
+        )
+    def _fill_example():
+        st.session_state.raw_input = EXAMPLE
+
+    with col_r:
+        st.write("")
+        st.write("")
+        st.button("예시 채우기", width="stretch", on_click=_fill_example)
+        run = st.button("🔍 분석 실행", type="primary", width="stretch")
+
+    with st.expander("입력 형식 안내"):
+        st.markdown(
+            "- 엑셀에서 **상품명 / 매입가 / 판매가** 세 열을 복사해 붙여넣으면 됩니다 (탭 구분).\n"
+            "- 헤더 행은 자동으로 건너뜁니다. 가격의 `원`, `,` 는 자동 제거됩니다.\n"
+            "- 매입가를 비우면 가격 판단은 시장가 기준으로만 이뤄집니다."
+        )
+
+    cfg = {
+        "target_margin": target_margin,
+        "min_margin": min_margin,
+        "fee_rate": fee_rate,
+        "cust_ship": cust_ship,
+        "ship_cost": ship_cost,
+        "packing": packing,
+    }
+
+    if run and raw.strip():
+        items = parse_paste(raw)
+        if items.empty:
+            st.warning("입력 형식을 인식하지 못했습니다. `상품명  매입가  판매가` 순서인지 확인하세요.")
+        else:
+            progress = st.progress(0.0, text="네이버 최저가 조회 중...")
+            session = get_session()
+            markets = []
+            for i, name in enumerate(items["상품명"].tolist()):
+                markets.append(lookup(name, session))
+                progress.progress((i + 1) / len(items),
+                                  text=f"[{i+1}/{len(items)}] {name} 조회 중...")
+            progress.empty()
+
+            if not items["매입가"].notna().all():
+                st.info("매입가가 비어 있는 상품은 마진율 대신 시장가 기준으로만 판단했습니다.")
+
+            diag_rows, bundle_rows = [], []
+            for (_, row), market in zip(items.iterrows(), markets):
+                cost = float(row["매입가"]) if pd.notna(row["매입가"]) else None
+                price = float(row["판매가"])
+                d = diagnose(cost, price, cfg, market)
+                d.update({"상품명": row["상품명"], "매입가": cost, "판매가": price})
+                diag_rows.append(d)
+
+                b = bundle_plan(cost, price, cfg, market)
+                b.update({"상품명": row["상품명"], "판매가": price})
+                bundle_rows.append(b)
+
+            st.session_state["diag"] = diag_rows
+            st.session_state["bundle"] = bundle_rows
+            st.session_state["markets"] = markets
+
+    if "diag" in st.session_state:
+        rows = st.session_state["diag"]
+        ok = sum(1 for r in rows if r["시장최저(배송포함)"])
+        raises = sum(1 for r in rows if r["판정"].startswith("🔵"))
+        cuts = sum(1 for r in rows if r["판정"].startswith(("🟠", "🔴")))
+        keeps = sum(1 for r in rows if r["판정"].startswith("🟢"))
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("분석 상품", f"{len(rows)}건")
+        c2.metric("시장가 확보", f"{ok}건")
+        c3.metric("인상 여력", f"{raises}건")
+        c4.metric("조정 필요", f"{cuts}건")
+        c5.metric("유지", f"{keeps}건")
+        st.caption(f"기준: 목표 마진 {target_margin*100:.0f}% · 최소 마진 {min_margin*100:.0f}% · "
+                   f"수수료 {fee_rate*100:.1f}% · 출고배송 {ship_cost:,}원")
+
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+            pd.DataFrame(rows)[
+                ["상품명", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
+                 "시장중앙(배송포함)", "가격지수", "판정", "권장가", "판매처", "경쟁배송비", "근거", "링크"]
+            ].to_excel(writer, index=False, sheet_name="가격진단")
+            pd.DataFrame(st.session_state["bundle"])[
+                ["상품명", "판매가", "적합도", "배송비부담(%)", "추천개수", "추천 묶음가",
+                 "추천 묶음 마진율(%)", "추천 근거"]
+            ].to_excel(writer, index=False, sheet_name="묶음전략")
+        st.download_button(
+            "📥 결과 엑셀 다운로드",
+            data=buf.getvalue(),
+            file_name=f"가격묶음진단_{datetime.now():%Y%m%d_%H%M}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+with tab_price:
+    if "diag" not in st.session_state:
+        st.info("① 입력 탭에서 분석을 실행하세요.")
+    else:
+        df = pd.DataFrame(st.session_state["diag"])
+        show = df[
+            ["상품명", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
+             "가격지수", "판정", "권장가", "판매처", "경쟁배송비", "근거"]
+        ].copy()
+        st.dataframe(
+            show,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "매입가": st.column_config.NumberColumn("매입가", format="%d원"),
+                "판매가": st.column_config.NumberColumn("판매가", format="%d원"),
+                "이익(원)": st.column_config.NumberColumn("이익", format="%d원"),
+                "마진율(%)": st.column_config.NumberColumn("마진율", format="%.1f%%"),
+                "시장최저(배송포함)": st.column_config.NumberColumn("시장 최저(배송포함)", format="%d원"),
+                "가격지수": st.column_config.NumberColumn(
+                    "가격지수", format="%.2f", help="우리 판매가 ÷ 시장 최저가. 1.0보다 크면 우리가 비싸다."),
+                "권장가": st.column_config.NumberColumn("권장가", format="%d원"),
+            },
+        )
+        st.caption("가격지수 = 우리 판매가 ÷ 시장 최저가(배송비 포함). "
+                   "0.95 이하는 인상 여력, 1.10 초과는 인하·원가 협상 대상입니다.")
+
+        st.markdown("#### 판단 기준")
+        st.markdown(
+            "- **권장가**는 `[마진 하한가, 시장 최저가×1.03]` 범위 안에서 정합니다.\n"
+            "- 마진 하한가 = `(매입가+배송원가+포장비−고객배송비) ÷ (1−수수료율−최소마진율)`\n"
+            "- 마진을 지키려면 시장 최저가보다 비싸야 하는 상품은 **원가 인하나 묶음 판매**로 풀어야 합니다."
+        )
+
+with tab_bundle:
+    if "bundle" not in st.session_state:
+        st.info("① 입력 탭에서 분석을 실행하세요.")
+    else:
+        bdf = pd.DataFrame(st.session_state["bundle"])
+        rank = {"✅ 묶음 추천": 0, "🟡 묶음 검토": 1, "⚪ 우선순위 낮음": 2, "⛔ 부적합": 3}
+        bdf["_r"] = bdf["적합도"].map(rank).fillna(4)
+        bdf = bdf.sort_values(["_r", "배송비부담(%)"], ascending=[True, False])
+
+        st.markdown("#### 1) 어떤 상품을 묶음으로 만드는 게 효율적인가")
+        st.dataframe(
+            bdf[["상품명", "판매가", "배송비부담(%)", "적합도"]],
+            width="stretch", hide_index=True,
+            column_config={
+                "판매가": st.column_config.NumberColumn("판매가", format="%d원"),
+                "배송비부담(%)": st.column_config.NumberColumn(
+                    "배송비 부담률", format="%.1f%%",
+                    help="출고 배송원가 ÷ 판매가. 높을수록 묶음으로 배송비를 한 번만 쓰는 효과가 큽니다."),
+            },
+        )
+
+        st.markdown("#### 2) 상품별 추천 묶음 수량")
+        st.dataframe(
+            bdf[["상품명", "적합도", "추천개수", "추천 묶음가", "추천 묶음 마진율(%)", "추천 근거"]],
+            width="stretch", hide_index=True,
+            column_config={
+                "추천개수": st.column_config.NumberColumn("추천 수량", format="%d개"),
+                "추천 묶음가": st.column_config.NumberColumn("묶음 판매가", format="%d원"),
+                "추천 묶음 마진율(%)": st.column_config.NumberColumn("묶음 마진율", format="%.1f%%"),
+            },
+        )
+
+        st.markdown("#### 3) 상품별 후보 비교")
+        for _, r in bdf.iterrows():
+            with st.expander(f"{r['상품명']} — {r['적합도']}"):
+                if not r["후보"]:
+                    st.write("객단가 상한을 넘어 묶음 후보가 없습니다.")
+                    continue
+                cand = pd.DataFrame(r["후보"])
+                st.dataframe(
+                    cand, width="stretch", hide_index=True,
+                    column_config={
+                        "묶음 판매가": st.column_config.NumberColumn(format="%d원"),
+                        "개당 실질가": st.column_config.NumberColumn(format="%d원"),
+                        "묶음 이익": st.column_config.NumberColumn(format="%d원"),
+                    },
+                )
+                if r["경쟁묶음"]:
+                    sizes = ", ".join(f"{k}개 {v}건" for k, v in r["경쟁묶음"].items())
+                    st.caption(f"경쟁사 묶음 구성: {sizes}")
+
+        st.caption("묶음 할인 가정: 2개 −2% · 3개 −4% · 5개 −7% · 10개 −11% · 20개 −15% "
+                   "(개당 단가 기준). 최소 마진을 지키고 배송비 비중이 낮을수록 높은 점수.")
+
+with tab_comp:
+    if "diag" not in st.session_state:
+        st.info("① 입력 탭에서 분석을 실행하세요.")
+    else:
+        markets = st.session_state.get("markets", [])
+        for r, m in zip(st.session_state["diag"], markets):
+            with st.expander(f"{r['상품명']} · 경쟁 {r['경쟁사수']}건"):
+                st.write(
+                    f"**시장 최저(배송포함):** {r['시장최저(배송포함)'] or '-'}원 · "
+                    f"**중앙값:** {r['시장중앙(배송포함)'] or '-'}원 · "
+                    f"**최저가 판매처:** {r['판매처'] or '-'} · **배송비:** {r['경쟁배송비'] or '-'}"
+                )
+                if r.get("링크"):
+                    st.markdown(f"[최저가 상품 보기]({r['링크']})")
+
+                if m.get("ok") and m.get("matches"):
+                    offers = pd.DataFrame([{
+                        "판매처": o["mall"] or "-",
+                        "상품명": o["title"],
+                        "가격": o["price"],
+                        "배송비": o["shipping"],
+                        "합계(배송포함)": o["price"] + (o["shipping"] or 0),
+                        "링크": o["link"],
+                    } for o in m["matches"][:15]]).sort_values("합계(배송포함)")
+                    st.dataframe(
+                        offers, width="stretch", hide_index=True,
+                        column_config={
+                            "가격": st.column_config.NumberColumn(format="%d원"),
+                            "배송비": st.column_config.NumberColumn(
+                                help="0원은 무료배송, 빈칸은 조건부·미표기", format="%d원"),
+                            "합계(배송포함)": st.column_config.NumberColumn(format="%d원"),
+                            "링크": st.column_config.LinkColumn(display_text="보기"),
+                        },
+                    )
+                else:
+                    st.warning("경쟁 상품 목록을 가져오지 못했습니다. 상품명을 더 구체적으로 입력해 보세요.")
+                st.caption(r["근거"])
