@@ -7,9 +7,14 @@
 
 실행: py -3 -m streamlit run price_copilot.py
 """
+import hashlib
+import html
 import io
+import json
 import math
+import os
 import re
+import urllib.parse
 from datetime import datetime
 
 import pandas as pd
@@ -299,6 +304,177 @@ def lookup(name: str, _session) -> dict:
 
 
 # ══════════════════════════════════════════════════════════
+# 4-1. 상품 검색 카드 / 관심 상품 / 가격 이력
+# ══════════════════════════════════════════════════════════
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FAV_PATH = os.path.join(BASE_DIR, "favorites.json")
+HISTORY_PATH = os.path.join(BASE_DIR, "price_history.jsonl")
+
+PLACEHOLDER_IMG = "data:image/svg+xml;utf8," + urllib.parse.quote(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300">'
+    '<rect width="100%" height="100%" fill="#f1f3f5"/>'
+    '<text x="50%" y="50%" font-family="sans-serif" font-size="18" fill="#adb5bd"'
+    ' text-anchor="middle" dominant-baseline="middle">NO IMAGE</text></svg>'
+)
+
+CARD_CSS = """
+<style>
+.pc-img {width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:10px;
+         border:1px solid #e9ecef; background:#f1f3f5; display:block;}
+.pc-title {font-size:0.9rem; font-weight:600; line-height:1.35; height:3.7rem;
+           overflow:hidden; margin:8px 0 4px; display:-webkit-box;
+           -webkit-line-clamp:3; -webkit-box-orient:vertical;
+           color:inherit; text-decoration:none;}
+.pc-title:hover {text-decoration:underline;}
+.pc-price {font-size:1.15rem; font-weight:700; color:#e03131; letter-spacing:-0.02em;}
+.pc-meta {font-size:0.78rem; color:#868e96; margin-top:2px;}
+.pc-ad {background:#fff3bf; color:#b07d00; border-radius:4px; padding:0 4px;
+        font-size:0.7rem; margin-left:4px;}
+</style>
+"""
+
+
+def _esc(v) -> str:
+    return html.escape(str(v or ""), quote=True)
+
+
+def _ship_label(o: dict) -> str:
+    if o.get("shipping") is None:
+        return "배송비 미표기" if not o.get("shipping_note") else o["shipping_note"]
+    return "무료배송" if o["shipping"] == 0 else f"배송 {o['shipping']:,}원"
+
+
+def _offer_key(o: dict) -> str:
+    pid = str(o.get("product_id") or "")
+    if pid:
+        return pid
+    raw = f"{o.get('title')}|{o.get('mall')}|{o.get('price')}"
+    return "h" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def load_favorites() -> dict:
+    try:
+        with open(FAV_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_favorites(favs: dict) -> None:
+    try:
+        with open(FAV_PATH, "w", encoding="utf-8") as f:
+            json.dump(favs, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        st.warning(f"관심 상품을 저장하지 못했습니다: {e}")
+
+
+def record_prices(offers: list[dict]) -> None:
+    """검색 결과를 가격 이력에 스냅샷으로 남긴다(같은 상품ID 기준)."""
+    ts = datetime.now().isoformat(timespec="seconds")
+    rows = [
+        {"ts": ts, "pid": _offer_key(o), "title": o["title"][:120],
+         "price": o["price"], "mall": o.get("mall") or ""}
+        for o in offers if not o.get("is_ad")
+    ]
+    if not rows:
+        return
+    try:
+        with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    except OSError:
+        return
+    last_prices.clear()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def last_prices() -> dict:
+    """상품ID별 직전 스냅샷 {pid: (시각, 가격)}."""
+    out = {}
+    try:
+        with open(HISTORY_PATH, encoding="utf-8") as f:
+            for line in f.readlines()[-8000:]:
+                try:
+                    r = json.loads(line)
+                    out[str(r["pid"])] = (r.get("ts", ""), int(r["price"]))
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        return {}
+    return out
+
+
+def _price_delta(o: dict, hist: dict) -> str:
+    prev = hist.get(_offer_key(o))
+    if not prev or prev[1] == o["price"]:
+        return ""
+    diff = o["price"] - prev[1]
+    when = (prev[0] or "")[:10].replace("-", "/")
+    arrow = "▲" if diff > 0 else "▼"
+    return f"직전 {prev[1]:,}원 → {arrow}{abs(diff):,}원 ({when})"
+
+
+def render_cards(offers: list[dict], key_prefix: str, cols_n: int = 4) -> None:
+    """이미지 중심 카드 그리드. 이미지·제목 클릭 시 상품 페이지, 버튼은 항상 열리는 검색 링크."""
+    if not offers:
+        st.info("표시할 상품이 없습니다.")
+        return
+    if "favs" not in st.session_state:
+        st.session_state["favs"] = load_favorites()
+    favs = st.session_state["favs"]
+    hist = last_prices()
+    cols = st.columns(cols_n, gap="medium")
+
+    for i, o in enumerate(offers):
+        pid = _offer_key(o)
+        search_link = o.get("search_link") or o.get("link") or "#"
+        detail = o.get("catalog_link") or o.get("link") or search_link
+        mall = o.get("mall") or (f"판매처 {o['sellers']}곳" if o.get("sellers") else "판매처 미표기")
+        with cols[i % cols_n]:
+            with st.container(border=True):
+                st.markdown(
+                    f'<a href="{_esc(search_link)}" target="_blank" rel="noopener noreferrer">'
+                    f'<img class="pc-img" src="{_esc(o.get("image") or PLACEHOLDER_IMG)}"'
+                    f' alt="{_esc(o["title"])[:60]}"></a>'
+                    f'<a class="pc-title" href="{_esc(search_link)}" target="_blank"'
+                    f' rel="noopener noreferrer">{_esc(o["title"])}</a>'
+                    f'<div class="pc-price">{int(o["price"]):,}원</div>'
+                    f'<div class="pc-meta">{_esc(mall)}'
+                    f' · {_esc(_ship_label(o))}'
+                    + (f' · <span class="pc-ad">광고</span>' if o.get("is_ad") else "")
+                    + "</div>",
+                    unsafe_allow_html=True,
+                )
+                extra = []
+                if o.get("rating"):
+                    extra.append(f"★{o['rating']} ({o.get('reviews') or 0:,})")
+                if o.get("sellers"):
+                    extra.append(f"판매처 {o['sellers']}곳")
+                delta = _price_delta(o, hist)
+                if delta:
+                    extra.append(delta)
+                if extra:
+                    st.caption(" · ".join(extra))
+
+                c1, c2 = st.columns([1, 1.25])
+                with c1:
+                    saved = pid in favs
+                    if st.button("★ 저장" if saved else "☆ 저장", key=f"{key_prefix}_fav_{pid}_{i}",
+                                 width="stretch"):
+                        if saved:
+                            favs.pop(pid, None)
+                        else:
+                            favs[pid] = {k: o.get(k) for k in (
+                                "title", "price", "shipping", "shipping_note", "mall",
+                                "link", "search_link", "image", "product_id", "sellers")}
+                        save_favorites(favs)
+                        st.rerun()
+                with c2:
+                    st.link_button("상품 페이지", detail)
+
+
+# ══════════════════════════════════════════════════════════
 # 5. 화면
 # ══════════════════════════════════════════════════════════
 st.title("💰 가격·묶음 판매 코파일럿")
@@ -324,16 +500,126 @@ with st.sidebar:
             "- 네이버 쇼핑 검색 API는 2026-07-31 종료되어 사용할 수 없습니다.\n"
             "- 쇼핑 사이트 직접 접속은 봇 차단(418)이므로, 쇼핑 카드가 포함된 "
             "검색 결과 페이지를 읽습니다.\n"
-            "- 결과는 조회 시점 기준이며 **최대 20여 건**의 표본입니다.\n\n"
+            "- 결과는 조회 시점 기준이며 **최대 20여 건**의 표본입니다.\n"
+            "- 상품 카탈로그 페이지는 네이버가 일부 네트워크를 차단해 열리지 않을 수 있습니다. "
+            "그때는 카드의 이미지를 누르면 검색 결과로 이동합니다.\n\n"
             "**팀 공유**\n"
             "`run.bat` 실행 → 브라우저가 열립니다. "
             "같은 사내망에서 쓰려면 `--server.address 0.0.0.0` 으로 실행하고 "
             "`http://내PC아이피:8501` 을 공유하세요."
         )
 
-tab_input, tab_price, tab_bundle, tab_comp = st.tabs(
-    ["① 입력", "② 가격 진단", "③ 묶음 전략", "④ 경쟁사 상세"]
+tab_search, tab_input, tab_price, tab_bundle, tab_comp, tab_fav = st.tabs(
+    ["🔎 상품 검색", "① 입력", "② 가격 진단", "③ 묶음 전략", "④ 경쟁사 상세", "⭐ 관심 상품"]
 )
+
+with tab_search:
+    st.markdown(CARD_CSS, unsafe_allow_html=True)
+    st.caption("상품명을 검색하면 네이버 쇼핑의 상품을 이미지·가격·판매처와 함께 보여줍니다.")
+
+    with st.form("search_form"):
+        cq, cb = st.columns([5, 1])
+        with cq:
+            q = st.text_input("상품명 검색", placeholder="예: 한일 레미탈 40kg / PP마대 100장",
+                              label_visibility="collapsed")
+        with cb:
+            go = st.form_submit_button("🔍 검색", type="primary", width="stretch")
+
+    if go:
+        if not q.strip():
+            st.warning("상품명을 입력하세요.")
+        else:
+            try:
+                with st.spinner("네이버 쇼핑에서 상품을 가져오는 중..."):
+                    fetched = ns.fetch_offers(ns.clean_query(q) or q)
+                if fetched:
+                    st.session_state["search_offers"] = fetched
+                    st.session_state["search_query"] = q
+                    st.session_state["search_page"] = 1
+                    record_prices(fetched)
+                else:
+                    st.warning("검색 결과가 없습니다. 상품명을 더 구체적으로 입력해 보세요.")
+            except Exception as e:
+                st.error(f"상품을 가져오지 못했습니다: {e}")
+
+    offers = st.session_state.get("search_offers") or []
+    if offers:
+        f1, f2, f3 = st.columns([2.2, 1.4, 1.0])
+        sort_key = f1.selectbox(
+            "정렬", ["배송포함가 낮은순", "가격 낮은순", "가격 높은순", "상품명", "판매처"],
+            label_visibility="collapsed")
+        page_size = f2.selectbox("페이지당", [8, 12, 16, 24], index=1, label_visibility="collapsed",
+                                 format_func=lambda n: f"{n}개씩 보기")
+        show_ads = f3.checkbox("광고 포함", value=False,
+                               help="광고 상품은 가격 비교에서 빼는 것이 정확합니다.")
+
+        items = [o for o in offers if show_ads or not o.get("is_ad")]
+        if sort_key == "가격 낮은순":
+            items.sort(key=lambda o: o["price"])
+        elif sort_key == "가격 높은순":
+            items.sort(key=lambda o: -o["price"])
+        elif sort_key == "상품명":
+            items.sort(key=lambda o: o["title"])
+        elif sort_key == "판매처":
+            items.sort(key=lambda o: (o.get("mall") or "", o["price"]))
+        else:
+            items.sort(key=lambda o: o["price"] + (o["shipping"] or 0))
+
+        eff = [o["price"] + (o["shipping"] or 0) for o in items]
+        with_img = sum(1 for o in items if o.get("image"))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("검색 결과", f"{len(items)}건")
+        m2.metric("최저 배송포함가", f"{min(eff):,}원" if eff else "-")
+        m3.metric("이미지 확보", f"{with_img}/{len(items)}")
+        m4.metric("광고 제외", f"{sum(1 for o in offers if o.get('is_ad'))}건" if not show_ads else "-")
+        st.caption(f"검색어: {st.session_state.get('search_query', '')} · "
+                   "이미지나 상품명을 누르면 네이버에서 해당 상품을 다시 조회합니다.")
+        st.caption("「상품 페이지」는 네이버 카탈로그로 연결됩니다. 네이버가 이 네트워크의 쇼핑 접속을 "
+                   "제한하면 카탈로그가 열리지 않을 수 있으니, 그때는 이미지/상품명 클릭을 사용하세요.")
+
+        pages = max(1, math.ceil(len(items) / page_size))
+        page = min(max(1, int(st.session_state.get("search_page", 1))), pages)
+        st.session_state["search_page"] = page
+        start = (page - 1) * page_size
+        render_cards(items[start:start + page_size], key_prefix="search")
+
+        if pages > 1:
+            p1, p2, p3 = st.columns([1, 3, 1])
+            if p1.button("◀ 이전", disabled=page <= 1, width="stretch", key="page_prev"):
+                st.session_state["search_page"] = page - 1
+                st.rerun()
+            p2.markdown(
+                f"<div style='text-align:center;padding-top:8px'>"
+                f"<b>{page}</b> / {pages} 페이지 · {len(items)}건</div>",
+                unsafe_allow_html=True)
+            if p3.button("다음 ▶", disabled=page >= pages, width="stretch", key="page_next"):
+                st.session_state["search_page"] = page + 1
+                st.rerun()
+
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+            pd.DataFrame([{
+                "상품명": o["title"],
+                "가격": o["price"],
+                "배송비": o["shipping"],
+                "배송포함가": o["price"] + (o["shipping"] or 0),
+                "판매처": o.get("mall") or "",
+                "판매처수": o.get("sellers"),
+                "평점": o.get("rating"),
+                "리뷰수": o.get("reviews"),
+                "광고": "Y" if o.get("is_ad") else "",
+                "이미지URL": o.get("image") or "",
+                "링크": o.get("link") or "",
+            } for o in items]).to_excel(writer, index=False, sheet_name="검색결과")
+        st.download_button(
+            "📥 검색 결과 엑셀 다운로드",
+            data=buf.getvalue(),
+            file_name=f"상품검색_{datetime.now():%Y%m%d_%H%M}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    else:
+        st.info("검색어를 입력하고 **🔍 검색**을 누르면 상품 이미지와 가격이 카드로 표시됩니다.")
+
 
 with tab_input:
     col_l, col_r = st.columns([4, 1])
@@ -539,16 +825,18 @@ with tab_comp:
 
                 if m.get("ok") and m.get("matches"):
                     offers = pd.DataFrame([{
-                        "판매처": o["mall"] or "-",
+                        "이미지": o.get("image") or "",
                         "상품명": o["title"],
+                        "판매처": o["mall"] or "-",
                         "가격": o["price"],
                         "배송비": o["shipping"],
                         "합계(배송포함)": o["price"] + (o["shipping"] or 0),
-                        "링크": o["link"],
+                        "링크": o.get("link") or o.get("search_link") or "",
                     } for o in m["matches"][:15]]).sort_values("합계(배송포함)")
                     st.dataframe(
                         offers, width="stretch", hide_index=True,
                         column_config={
+                            "이미지": st.column_config.ImageColumn("이미지", width="small"),
                             "가격": st.column_config.NumberColumn(format="%d원"),
                             "배송비": st.column_config.NumberColumn(
                                 help="0원은 무료배송, 빈칸은 조건부·미표기", format="%d원"),
@@ -556,6 +844,40 @@ with tab_comp:
                             "링크": st.column_config.LinkColumn(display_text="보기"),
                         },
                     )
+                    st.caption("이미지로 동일 상품인지 바로 확인하세요. 링크는 네이버 카탈로그이며, "
+                               "네이버가 네트워크를 차단하면 열리지 않을 수 있습니다.")
                 else:
                     st.warning("경쟁 상품 목록을 가져오지 못했습니다. 상품명을 더 구체적으로 입력해 보세요.")
                 st.caption(r["근거"])
+
+with tab_fav:
+    if "favs" not in st.session_state:
+        st.session_state["favs"] = load_favorites()
+    favs = st.session_state["favs"]
+    if not favs:
+        st.info("상품 검색 결과 카드에서 ☆ 저장을 누르면 여기에 모입니다.")
+    else:
+        c1, c2 = st.columns([4, 1])
+        c1.caption(f"저장된 상품 {len(favs)}건 · favorites.json 에 보관되어 앱을 다시 켜도 남아 있습니다.")
+        if c2.button("전체 삭제", width="stretch"):
+            st.session_state["favs"] = {}
+            save_favorites({})
+            st.rerun()
+
+        render_cards(list(favs.values()), key_prefix="fav")
+
+        fbuf = io.BytesIO()
+        with pd.ExcelWriter(fbuf, engine="xlsxwriter") as writer:
+            pd.DataFrame([{
+                "상품명": o.get("title"),
+                "가격": o.get("price"),
+                "배송비": o.get("shipping"),
+                "판매처": o.get("mall") or "",
+                "링크": o.get("link") or "",
+            } for o in favs.values()]).to_excel(writer, index=False, sheet_name="관심상품")
+        st.download_button(
+            "📥 관심 상품 엑셀 다운로드",
+            data=fbuf.getvalue(),
+            file_name=f"관심상품_{datetime.now():%Y%m%d_%H%M}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
