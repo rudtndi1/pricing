@@ -158,7 +158,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         out["시장중앙(배송포함)"] = mid
         out["경쟁사수"] = market["match_count"]
         cheap = market["cheapest"]
-        out["판매처"] = cheap["mall"] or "-"
+        out["판매처"] = cheap["mall"] or "판매처 미표기"
         out["경쟁배송비"] = "무료" if (cheap["shipping"] or 0) == 0 else f"{cheap['shipping']:,}원"
         out["이미지"] = cheap.get("image") or ""
         out["링크"] = cheap.get("link") or cheap.get("search_link") or ""
@@ -567,7 +567,7 @@ def render_market_detail(r: dict, m: dict | None) -> None:
 
     if r.get("이미지"):
         st.image(r["이미지"], width=150)
-    st.markdown(f"최저가 판매처: **{r['판매처'] or '-'}** · 배송비 {r['경쟁배송비'] or '-'}")
+    st.markdown(f"최저가 판매처: **{r['판매처'] or '판매처 미표기'}** · 배송비 {r['경쟁배송비'] or '-'}")
     if r.get("링크"):
         st.link_button("최저가 상품 열기", r["링크"])
     if m and m.get("query_used"):
