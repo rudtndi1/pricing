@@ -10,3 +10,13 @@ venv
 .env
 .env.*
 !.env.example
+
+# 런타임 데이터·로그 (이미지에 넣지 않음)
+favorites.json
+price_history.jsonl
+streamlit.log
+
+# 배포와 무관한 로컬 산출물
+*.zip
+price_copilot_package/
+chromedriver.exe
