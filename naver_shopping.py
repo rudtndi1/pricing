@@ -37,7 +37,7 @@ BASE = "https://m.search.naver.com/search.naver"
 DESKTOP_BASE = "https://search.naver.com/search.naver"
 
 BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만",
-             "부품", "호환", "리필", "커버만", "소켓만", "파레트", "팔레트"]
+             "부품", "호환", "리필", "커버만", "소켓만", "파레트", "팔레트", "미포함"]
 
 STOPWORDS = {"EA", "PCS", "SET", "NEW", "THE", "FOR", "ON", "AT", "AND", "OR", "OF", "TO", "IN"}
 
@@ -73,10 +73,11 @@ COUNT_RE = re.compile(r"^\(?\s*[\d,]+\s*\)?$")
 # 검색어 정리 / 토큰화
 # ─────────────────────────────────────────────────────────────
 # 자사 PB 브랜드 — 상품명 앞에 붙어 있으면 경쟁 상품 검색을 막으므로 떼어내고도 조회한다
-DEFAULT_BRANDS = ("에이스하드웨어", "SEE")
+DEFAULT_BRANDS = ("에이스하드웨어", "SEE", "로그홈")
 
 # 상품명 앞에 붙는 수식어 — 브랜드를 떼도 검색이 좁으면 이것까지 제거
-GENERIC_WORDS = {"더", "밝은", "고급", "프리미엄", "국산", "정품", "신형", "업그레이드", "대용량", "인기"}
+GENERIC_WORDS = {"더", "밝은", "고급", "프리미엄", "국산", "정품", "신형", "업그레이드",
+                  "대용량", "인기", "길이", "색상", "컬러"}
 
 
 def clean_query(text: str) -> str:
@@ -91,6 +92,9 @@ def clean_query(text: str) -> str:
 def _normalize(text: str) -> str:
     text = str(text).replace("_", " ")
     text = re.sub(r"[\"'“”‘’]", " ", text)
+    # 괄호는 기호만 지우고 내용은 남긴다 — "(지문인식)" 같은 옵션이 사라지면
+    # 다른 모델(비지문)과 섞여서 가격 비교가 틀어진다.
+    text = re.sub(r"[()\[\]{}]", " ", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
@@ -187,14 +191,17 @@ def specs_compatible(name_specs: set[tuple[str, str]],
     규격 비교: 같은 단위에 다른 값이 적혀 있으면 다른 상품,
     수량·중량이 통째로 빠져 있으면 다른 상품, 규격(전력·직경) 표기 생략은 허용.
     """
+    hits = 0
     for num, unit in name_specs:
         values = {n for n, u in title_specs if u == unit}
         if num in values:
+            hits += 1
             continue
         if not values and unit not in QTY_UNITS:
             continue
         return False
-    return True
+    # 규격이 있는 상품인데 제목에 하나도 안 맞으면 다른 상품이다 (예: 보강판 550mm)
+    return hits > 0 or not name_specs
 
 
 def match_score(tokens: list[str], title: str) -> int:
@@ -497,38 +504,37 @@ def analyze(product_name: str, session: requests.Session | None = None,
     """
     상품 1건 조회 + 시장 분석.
 
-    브랜드+상품명으로 결과가 부족하면 상품명만(브랜드 제거), 그다음 핵심 상품명으로
-    재검색한다. 경쟁 상품이 min_matches 이상 잡히면 거기서 멈춘다.
+    브랜드+상품명, 브랜드 제거, 핵심 상품명 순으로 최대 3번 조회해 결과를 합친 뒤,
+    브랜드를 뺀 상품명으로 한 번만 매칭한다. 브랜드 때문에 결과가 0건이 되거나
+    검색어마다 결과가 달라지는 문제를 막는다.
     """
-    tried = []
-    best = None
-    last_error = ""
+    variants = query_variants(product_name)[:3]
     market_name = strip_brand(product_name) or product_name
-    for query in query_variants(product_name):
+    offers, seen, tried = [], set(), []
+    last_error = ""
+
+    for query in variants:
         try:
-            offers = fetch_offers(query, session)
+            got = fetch_offers(query, session)
         except Exception as e:
             last_error = str(e)
             tried.append({"query": query, "error": last_error})
             continue
-        if not offers:
-            tried.append({"query": query, "count": 0})
-            continue
+        tried.append({"query": query, "count": len(got)})
+        for o in got:
+            key = o.get("product_id") or f"{o['title']}|{o.get('mall')}|{o['price']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            offers.append(o)
 
-        result = rank_offers(offers, market_name, include_shipping=include_shipping)
-        tried.append({"query": query, "count": len(offers),
-                      "matches": result.get("match_count", 0)})
-        result["query_used"] = query
-        result["queries_tried"] = list(tried)
-        if result.get("ok") and (best is None or
-                                 result["match_count"] > best.get("match_count", 0)):
-            best = result
-        if best and best.get("match_count", 0) >= min_matches:
-            break
-
-    if best is None:
+    if not offers:
         return {"ok": False, "error": last_error or "검색 결과 없음", "matches": [],
                 "stage": "없음", "bundle_sizes": {}, "match_count": 0,
                 "queries_tried": tried}
-    best["queries_tried"] = tried
-    return best
+
+    result = rank_offers(offers, market_name, include_shipping=include_shipping)
+    result["query_used"] = " / ".join(variants)
+    result["queries_tried"] = tried
+    result["offer_count"] = len(offers)
+    return result
