@@ -391,11 +391,12 @@ def fetch_offers(keyword: str, session: requests.Session | None = None) -> list[
     raise RuntimeError("네이버 조회 실패(" + ", ".join(errors) + ")")
 
 
-def _effective(offer: dict) -> int:
-    return offer["price"] + (offer["shipping"] or 0)
+def _effective(offer: dict, include_shipping: bool = True) -> int:
+    return offer["price"] + ((offer["shipping"] or 0) if include_shipping else 0)
 
 
-def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
+def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
+                include_shipping: bool = True) -> dict:
     """
     상품명 매칭으로 비교 가능한 경쟁 상품을 고르고 시장 지표를 계산.
     광고(is_ad) 상품은 시장 최저가 계산에서 제외한다.
@@ -435,12 +436,12 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
         stage = "완화"
 
     if len(matched) >= 5:
-        vals = sorted(_effective(o) for o in matched)
+        vals = sorted(_effective(o, include_shipping) for o in matched)
         q1 = vals[len(vals) // 4]
         q3 = vals[(len(vals) * 3) // 4]
         iqr = q3 - q1
         lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-        filtered = [o for o in matched if lo <= _effective(o) <= hi]
+        filtered = [o for o in matched if lo <= _effective(o, include_shipping) <= hi]
         if len(filtered) >= 3:
             matched = filtered
 
@@ -448,9 +449,9 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
         return {"ok": False, "matches": [], "stage": stage, "bundle_sizes": {},
                 "match_count": 0, "ad_count": sum(1 for o in offers if o.get("is_ad"))}
 
-    matched.sort(key=lambda x: _effective(x))
+    matched.sort(key=lambda x: _effective(x, include_shipping))
     cheapest = matched[0]
-    eff = [_effective(o) for o in matched]
+    eff = [_effective(o, include_shipping) for o in matched]
 
     sizes: dict[int, int] = {}
     for o in matched:
@@ -475,7 +476,7 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30) -> dict:
 
 
 def analyze(product_name: str, session: requests.Session | None = None,
-            min_matches: int = 3) -> dict:
+            min_matches: int = 3, include_shipping: bool = True) -> dict:
     """
     상품 1건 조회 + 시장 분석.
 
@@ -497,7 +498,7 @@ def analyze(product_name: str, session: requests.Session | None = None,
             tried.append({"query": query, "count": 0})
             continue
 
-        result = rank_offers(offers, market_name)
+        result = rank_offers(offers, market_name, include_shipping=include_shipping)
         tried.append({"query": query, "count": len(offers),
                       "matches": result.get("match_count", 0)})
         result["query_used"] = query

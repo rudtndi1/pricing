@@ -23,7 +23,14 @@ import streamlit as st
 
 import naver_shopping as ns
 
-st.set_page_config(page_title="가격·묶음 판매 코파일럿", page_icon="💰", layout="wide")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOGO_PATH = os.path.join(BASE_DIR, "assets", "logo.webp")
+
+st.set_page_config(
+    page_title="유진홈센터 가격 진단",
+    page_icon=LOGO_PATH if os.path.exists(LOGO_PATH) else "🏷️",
+    layout="wide",
+)
 
 BUNDLE_SIZES = [2, 3, 5, 10, 20]
 BUNDLE_DISCOUNT = {2: 0.02, 3: 0.04, 5: 0.07, 10: 0.11, 20: 0.15}
@@ -116,6 +123,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
     min_m = cfg["min_margin"]
     target_m = cfg["target_margin"]
     has_cost = cost is not None
+    basis = "배송 포함" if cfg.get("include_shipping", True) else "상품가"
 
     profit = price * (1 - fee_rate) + cust_ship - cost - ship - pack if has_cost else None
     margin = (profit / price) if (has_cost and price > 0) else None
@@ -140,6 +148,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         "최저가(상품)": None,
         "최저가배송비": None,
         "매칭": "",
+        "기준": basis,
     }
 
     if market.get("ok"):
@@ -186,7 +195,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         else:
             out["판정"] = "🟢 적정"
 
-        bits = [f"시장 최저 {low:,}원(배송포함) 대비 {gap:+.1f}%"]
+        bits = [f"시장 최저 {low:,}원({basis}) 대비 {gap:+.1f}%"]
         if not has_cost:
             bits.append("매입가 미입력 — 마진 판단 제외")
         else:
@@ -308,14 +317,13 @@ def get_session() -> requests.Session:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def lookup(name: str, _session) -> dict:
-    return ns.analyze(name, _session)
+def lookup(name: str, include_shipping: bool, _session) -> dict:
+    return ns.analyze(name, _session, include_shipping=include_shipping)
 
 
 # ══════════════════════════════════════════════════════════
 # 4-1. 상품 검색 카드 / 관심 상품 / 가격 이력
 # ══════════════════════════════════════════════════════════
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FAV_PATH = os.path.join(BASE_DIR, "favorites.json")
 HISTORY_PATH = os.path.join(BASE_DIR, "price_history.jsonl")
 
@@ -486,38 +494,20 @@ def render_cards(offers: list[dict], key_prefix: str, cols_n: int = 4) -> None:
 # ══════════════════════════════════════════════════════════
 # 5. 화면 — 한 화면 대시보드 (입력 + 진단 + 경쟁사 + 묶음)
 # ══════════════════════════════════════════════════════════
-st.title("💰 가격 진단 대시보드")
-st.caption("상품명·매입가·판매가를 엑셀에서 복사해 그대로 붙여넣으면 "
-           "시장 최저가 비교·판정·권장가까지 한 표로 나옵니다.")
+logo_col, title_col = st.columns([1, 4], vertical_alignment="center")
+if os.path.exists(LOGO_PATH):
+    logo_col.image(LOGO_PATH, width=250)
+title_col.title("가격 진단 대시보드")
+title_col.caption("상품명·매입가·판매가를 엑셀에서 복사해 그대로 붙여넣으면 "
+                  "시장 최저가 비교·판정·권장가까지 한 표로 나옵니다.")
 
-with st.sidebar:
-    st.header("⚙️ 판단 기준")
-    target_margin = st.slider("목표 마진율 (%)", 5, 60, 25) / 100
-    min_margin = st.slider("최소 허용 마진율 (%)", 0, 40, 15) / 100
-    fee_rate = st.slider("판매 수수료율 (%)", 0.0, 20.0, 0.0, 0.1) / 100
-
-    st.divider()
-    st.header("🚚 배송·포장")
-    cust_ship = st.number_input("고객 부과 배송비 (원)", 0, 100_000, 0, 500)
-    ship_cost = st.number_input("출고 배송원가 (원)", 0, 100_000, 3_000, 500,
-                                help="한 주문을 보낼 때 우리가 실제로 부담하는 배송비")
-    packing = st.number_input("포장·부자재비 (원)", 0, 100_000, 0, 500)
-
-    st.divider()
-    with st.expander("📡 데이터 출처 / 팀 공유"):
-        st.markdown(
-            "- 가격 데이터: **네이버 쇼핑 리스트** (일반 요청으로 조회)\n"
-            "- 네이버 쇼핑 검색 API는 2026-07-31 종료되어 사용할 수 없습니다.\n"
-            "- 쇼핑 사이트 직접 접속은 봇 차단(418)이므로, 쇼핑 카드가 포함된 "
-            "검색 결과 페이지를 읽습니다.\n"
-            "- 결과는 조회 시점 기준이며 **최대 20여 건**의 표본입니다.\n"
-            "- 상품 카탈로그 페이지는 네이버가 일부 네트워크를 차단해 열리지 않을 수 있습니다. "
-            "그때는 카드의 이미지를 누르면 검색 결과로 이동합니다.\n\n"
-            "**팀 공유**\n"
-            "`run.bat` 실행 → 브라우저가 열립니다. "
-            "같은 사내망에서 쓰려면 `--server.address 0.0.0.0` 으로 실행하고 "
-            "`http://내PC아이피:8501` 을 공유하세요."
-        )
+# 판단 기준은 고정값을 사용한다 (화면에서 조정하지 않음)
+target_margin = 0.25
+min_margin = 0.15
+fee_rate = 0.0
+cust_ship = 0
+ship_cost = 3_000
+packing = 0
 
 CONFIG = {
     "target_margin": target_margin,
@@ -532,12 +522,13 @@ CONFIG = {
 def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> None:
     """붙여넣은 전체 행을 한 번에 진단해 세션에 저장한다."""
     names = table["상품명"].tolist()
+    include_shipping = bool(cfg.get("include_shipping", True))
     if fetch_market:
         session = get_session()
         markets = []
         progress = st.progress(0.0, text="시장 최저가 조회 중...")
         for i, name in enumerate(names):
-            markets.append(lookup(name, session))
+            markets.append(lookup(name, include_shipping, session))
             progress.progress((i + 1) / len(names), text=f"[{i+1}/{len(names)}] {name}")
         progress.empty()
     else:
@@ -559,14 +550,16 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
     st.session_state["bundle"] = bundle_rows
     st.session_state["markets"] = markets
     st.session_state["analyzed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    st.session_state["ship_mode_used"] = ("배송비 포함" if include_shipping else "배송비 별도")
 
 
 def render_market_detail(r: dict, m: dict | None) -> None:
     """선택한 행의 경쟁사 상세."""
     st.markdown(f"#### 🏷️ {r['상품명']}")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("시장 최저(배송포함)", f"{r['시장최저(배송포함)']:,}원" if r["시장최저(배송포함)"] else "-")
-    c2.metric("시장 중앙(배송포함)", f"{r['시장중앙(배송포함)']:,}원" if r["시장중앙(배송포함)"] else "-")
+    basis = r.get("기준") or "배송 포함"
+    c1.metric(f"시장 최저({basis})", f"{r['시장최저(배송포함)']:,}원" if r["시장최저(배송포함)"] else "-")
+    c2.metric(f"시장 중앙({basis})", f"{r['시장중앙(배송포함)']:,}원" if r["시장중앙(배송포함)"] else "-")
     c3.metric("경쟁 상품", f"{r['경쟁사수']}건")
     c4.metric("우리 판매가", f"{int(r['판매가']):,}원")
 
@@ -637,6 +630,14 @@ with tab_dash:
                     st.rerun()
         st.caption("엑셀에서 **상품명 / 매입가 / 판매가** 세 열을 복사해 붙여넣으세요. "
                    "헤더 행·빈 줄·`원`·`,` 는 자동으로 처리됩니다.")
+        ship_mode = st.radio(
+            "가격 비교 기준",
+            ["배송비 포함", "배송비 별도"],
+            horizontal=True,
+            key="ship_mode",
+            help="배송비 포함: 상품가+배송비로 최저가 비교 · 배송비 별도: 상품 가격만으로 비교",
+        )
+        include_shipping = ship_mode == "배송비 포함"
 
     if run:
         if not raw.strip():
@@ -646,7 +647,8 @@ with tab_dash:
             if table.empty:
                 st.warning("입력 형식을 인식하지 못했습니다. `상품명  매입가  판매가` 순서인지 확인하세요.")
             else:
-                run_bulk_diagnosis(table, CONFIG, fetch_market)
+                run_bulk_diagnosis(table, dict(CONFIG, include_shipping=include_shipping),
+                                   fetch_market)
 
     if "diag" in st.session_state:
         rows = st.session_state["diag"]
@@ -663,6 +665,7 @@ with tab_dash:
         m4.metric("조정 필요", f"{cuts}건")
         m5.metric("유지", f"{keeps}건")
 
+        used = st.session_state.get("ship_mode_used", "배송비 포함")
         df = pd.DataFrame(rows)
         show = df[[
             "이미지", "상품명", "매입가", "판매가", "이익(원)", "마진율(%)",
@@ -691,10 +694,10 @@ with tab_dash:
                     "최저가 배송비", format="%d원",
                     help="0원은 무료배송, 빈칸은 조건부·미표기"),
                 "시장최저(배송포함)": st.column_config.NumberColumn(
-                    "시장 최저(배송포함)", format="%d원",
-                    help="상품 가격 + 배송비가 가장 싼 매물의 합계"),
+                    f"시장 최저({used})", format="%d원",
+                    help="선택한 기준에서 가장 싼 매물의 가격"),
                 "시장중앙(배송포함)": st.column_config.NumberColumn(
-                    "시장 중앙(배송포함)", format="%d원",
+                    f"시장 중앙({used})", format="%d원",
                     help="경쟁 상품 가격의 중앙값 — 최저가가 이상하게 싼 매물인지 판단용"),
                 "가격지수": st.column_config.NumberColumn(
                     "가격지수", format="%.2f",
@@ -717,11 +720,9 @@ with tab_dash:
                 render_market_detail(rows[idx], markets[idx] if idx < len(markets) else None)
         else:
             st.caption("표의 행을 클릭하면 그 상품의 경쟁사 상세가 아래에 나타납니다.")
-        st.caption(
-            f"기준: 목표 마진 {target_margin*100:.0f}% · 최소 마진 {min_margin*100:.0f}% · "
-            f"수수료 {fee_rate*100:.1f}% · 출고배송 {ship_cost:,}원 · "
-            f"분석 {st.session_state.get('analyzed_at', '')}"
-        )
+        if used != ship_mode:
+            st.warning(f"지금 결과는 「{used}」 기준입니다. 「{ship_mode}」로 다시 보려면 진단 실행을 누르세요.")
+        st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')}")
 
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
