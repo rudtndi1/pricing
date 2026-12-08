@@ -43,6 +43,23 @@ EXAMPLE = """상품명\t매입가\t판매가
 에이스하드웨어 _더 밝은 LED일자등_30W(주광색)\t4,350\t7,900"""
 
 
+# 찾은 최저가 강조 색 — 표에서 한눈에 보이도록
+LOWEST_CELL = "background-color: #FFF0D4; color: #C92A2A; font-weight: 700;"
+MARKET_LOW_CELL = "background-color: #DCF5E3; color: #1B7A34; font-weight: 700;"
+CHEAPEST_ROW = "background-color: #FFF6E0; font-weight: 600;"
+
+
+def _highlight_prices(df: pd.DataFrame):
+    """최저가(상품)·시장 최저 열에 배경색을 입힌 표를 돌려준다."""
+    styler = df.style
+    cols = (("최저가(상품)", LOWEST_CELL), ("시장최저(배송포함)", MARKET_LOW_CELL))
+    for col, css in cols:
+        if col in df.columns:
+            styler = styler.apply(
+                lambda s, c=css: [c if pd.notna(v) else "" for v in s], subset=[col])
+    return styler
+
+
 # ══════════════════════════════════════════════════════════
 # 1. 붙여넣기 파싱
 # ══════════════════════════════════════════════════════════
@@ -657,9 +674,12 @@ def render_market_detail(r: dict, m: dict | None) -> None:
             "배송비": o["shipping"],
             "합계(배송포함)": o["price"] + (o["shipping"] or 0),
             "링크": o.get("link") or o.get("search_link") or "",
-        } for o in m["matches"][:15]]).sort_values("합계(배송포함)")
+        } for o in m["matches"][:15]]).sort_values("합계(배송포함)").reset_index(drop=True)
+        # 맨 윗줄이 그 상품의 찾은 최저가
+        offers_style = offers.style.apply(
+            lambda r: [CHEAPEST_ROW] * len(r) if r.name == 0 else [""] * len(r), axis=1)
         st.dataframe(
-            offers, width="stretch", hide_index=True,
+            offers_style, width="stretch", hide_index=True,
             height=min(35 * (len(offers) + 1), 520),
             column_config={
                 "이미지": st.column_config.ImageColumn("이미지", width="small"),
@@ -749,7 +769,7 @@ with tab_dash:
             "가격지수", "판정", "권장가", "판매처", "링크",
         ]].copy()
         event = st.dataframe(
-            show,
+            _highlight_prices(show),
             width="stretch",
             hide_index=True,
             height=min(38 * (len(show) + 1) + 12, 960),
@@ -799,7 +819,8 @@ with tab_dash:
             st.caption("표의 행을 클릭하면 그 상품의 경쟁사 상세가 아래에 나타납니다.")
         if used != ship_mode:
             st.warning(f"지금 결과는 「{used}」 기준입니다. 「{ship_mode}」로 다시 보려면 진단 실행을 누르세요.")
-        st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')}")
+        st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')} · "
+                   f"🟨 찾은 최저가(상품가) · 🟩 시장 최저({used})")
 
         buf = io.BytesIO()
         price_df = df[[
