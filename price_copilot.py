@@ -541,7 +541,9 @@ target_margin = 0.25
 min_margin = 0.15
 fee_rate = 0.0
 cust_ship = 0
-ship_cost = 3_000
+# 우리 쪽 택배비 — 화면에서 입력한다. 기본 0원이면 이익 = 판매가 − 매입가.
+# 예전처럼 3,000원을 무조건 빼면 3,900원짜리 상품이 손실로 보인다.
+ship_cost = 0
 packing = 0
 
 CONFIG = {
@@ -769,6 +771,12 @@ with tab_dash:
             help="배송비 포함: 상품가+배송비로 최저가 비교 · 배송비 별도: 상품 가격만으로 비교",
         )
         include_shipping = ship_mode == "배송비 포함"
+        own_ship = st.number_input(
+            "우리 배송비(원)", min_value=0, max_value=100_000, value=int(ship_cost),
+            step=500, key="own_ship",
+            help="판매가에 포함된 우리 쪽 택배비. 이익 = 판매가 − 매입가 − 우리 배송비 "
+                 "(− 판매 수수료). 무료배송이면 실제 택배 원가를 넣으세요. 0원이면 택배비 없이 계산합니다.")
+        CONFIG["ship_cost"] = int(own_ship)
 
     if run:
         if not raw.strip():
@@ -817,7 +825,9 @@ with tab_dash:
                 "경쟁상품": st.column_config.TextColumn("찾은 상품명", width="large"),
                 "매입가": st.column_config.NumberColumn("매입가", format="%,d원"),
                 "판매가": st.column_config.NumberColumn("판매가", format="%,d원"),
-                "이익(원)": st.column_config.NumberColumn("이익", format="%,d원"),
+                "이익(원)": st.column_config.NumberColumn(
+                    "이익", format="%,d원",
+                    help="판매가 − 매입가 − 우리 배송비(− 판매 수수료)"),
                 "마진율(%)": st.column_config.NumberColumn("마진율", format="%.1f%%"),
                 "최저가(상품)": st.column_config.NumberColumn(
                     "최저가(상품)", format="%,d원",
@@ -859,7 +869,8 @@ with tab_dash:
             st.caption("표의 행을 클릭하면 그 상품의 경쟁사 상세가 아래에 나타납니다.")
         if used != ship_mode:
             st.warning(f"지금 결과는 「{used}」 기준입니다. 「{ship_mode}」로 다시 보려면 진단 실행을 누르세요.")
-        st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')} · "
+        st.caption(f"가격 기준: {used} · 우리 배송비 {CONFIG['ship_cost']:,}원 반영 · "
+                   f"분석 {st.session_state.get('analyzed_at', '')} · "
                    f"🟦 우리 판매가 · 🟨 찾은 최저가(상품가)")
         if st.session_state.get("market_fail"):
             n_fail, n_all, why = st.session_state["market_fail"]
