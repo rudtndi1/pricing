@@ -95,6 +95,8 @@ MODIFIER_WORDS = {"주키", "푸시풀", "무타공", "디지털", "일체형", 
                   "수리", "설치", "구형", "신형", "버전", "버젼", "낱개"}
 COLOR_WORDS = {"주광색", "전구색", "자연광", "백색", "흑색", "은색",
                "화이트", "블랙", "실버", "골드"}
+# 상품 종류가 아닌 내부 채널·구분 표기 — 상품명에 섞여 있어도 종류로 쓰지 않는다
+CHANNEL_WORDS = {"b2b", "일반사"}
 
 
 def clean_query(text: str) -> str:
@@ -198,10 +200,16 @@ def category_words(product_name: str, brands=DEFAULT_BRANDS) -> list[str]:
     for tok in re.findall(r"[가-힣]{2,}", text):
         if tok in GENERIC_WORDS or tok in MODIFIER_WORDS or tok in COLOR_WORDS:
             continue
+        if tok in CHANNEL_WORDS:
+            continue
         if re.search(r"\d", tok):
             continue
         if tok not in words:
             words.append(tok)
+    if not words:
+        # 한글 종류 명사가 없는 이름(CV 25SQ 4C 등)은 영문 계열명을 종류로 쓴다
+        words = [t for t in re.findall(r"[A-Za-z]{2,}", text)
+                 if t.upper() not in STOPWORDS][:1]
     return words
 
 

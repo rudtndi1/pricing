@@ -211,3 +211,10 @@ def test_get_page_gives_up_with_reason(monkeypatch):
     with pytest.raises(RuntimeError, match="HTTP 429"):
         ns._get_page(session, "http://x", {})
     assert session.calls == 3
+
+
+def test_channel_prefix_is_not_a_category():
+    # 'b2b 일반사'는 내부 구분 표기 — 종류 명사로 쓰면 어떤 제목도 통과하지 못한다
+    assert ns.category_words("b2b 일반사_CV 25SQ*4C") == ["CV"]
+    assert ns._has_category("TFR- CV 25SQ 4C 전선", ns.category_words("b2b 일반사_CV 25SQ*4C"))
+    assert not ns._has_category("LED 직관 형광등", ns.category_words("b2b 일반사_CV 25SQ*4C"))
