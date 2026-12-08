@@ -2,6 +2,8 @@
 
 L900 드론 키트가 도어락의 정밀 매칭으로 통과했던 문제를 막는다.
 """
+import pytest
+
 import naver_shopping as ns
 
 NAME = "로그홈 디지털도어락 주키 무타공 L900"
@@ -177,3 +179,35 @@ def test_brand_skips_model_codes_and_category_words():
     matched = _offers("CR-13 조선 선재 용접봉", "EN950 에버넷 도어락",
                       "도어락 에버넷 L900", "L900 에버넷 도어락")
     assert ns.market_brand(matched, ["도어락"]) == ""
+
+
+class _Resp:
+    def __init__(self, code):
+        self.status_code = code
+        self.text = ""
+        self.encoding = None
+
+
+class _FakeSession:
+    def __init__(self, codes):
+        self.codes = list(codes)
+        self.calls = 0
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        return _Resp(self.codes.pop(0))
+
+
+def test_get_page_retries_when_naver_throttles(monkeypatch):
+    monkeypatch.setattr(ns.time, "sleep", lambda *_: None)
+    session = _FakeSession([429, 200])
+    assert ns._get_page(session, "http://x", {}).status_code == 200
+    assert session.calls == 2
+
+
+def test_get_page_gives_up_with_reason(monkeypatch):
+    monkeypatch.setattr(ns.time, "sleep", lambda *_: None)
+    session = _FakeSession([429, 429, 429])
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        ns._get_page(session, "http://x", {})
+    assert session.calls == 3

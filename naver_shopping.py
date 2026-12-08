@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+import time
 import urllib.parse
 from statistics import median
 
@@ -72,6 +73,9 @@ BUNDLE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*(?:개입|개|매입|세트|팩|장|
 # 평점/리뷰 줄: "4.72", "(", "81", ")"
 RATING_RE = re.compile(r"^[0-5]\.\d{1,2}$")
 COUNT_RE = re.compile(r"^\(?\s*[\d,]+\s*\)?$")
+
+# 잠시 뒤 다시 시도할 만한 응답 — 네이버 쇼핑이 연속 조회를 막을 때
+RETRY_STATUS = {429, 418, 403, 500, 502, 503, 504}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -486,6 +490,32 @@ def parse_offers(html: str) -> list[dict]:
 # ─────────────────────────────────────────────────────────────
 # 조회
 # ─────────────────────────────────────────────────────────────
+def _get_page(session: requests.Session, url: str, params: dict,
+              tries: int = 3) -> requests.Response:
+    """
+    페이지 조회 + 제한(429·418·5xx) 대응 재시도.
+    상품을 수십 개 연속 조회하면 네이버가 잠시 막는데, 그때 바로 포기하면
+    "시장 최저가 없음"이 되어버린다. 몇 번 쉬었다 다시 시도한다.
+    """
+    delay = 1.5
+    last = "조회 실패"
+    for i in range(tries):
+        try:
+            res = session.get(url, params=params, headers=HEADERS, timeout=15)
+        except Exception as e:                     # noqa: BLE001 — 네트워크 오류 전반
+            last = f"{type(e).__name__}: {e}"
+        else:
+            if res.status_code == 200:
+                return res
+            last = f"HTTP {res.status_code}"
+            if res.status_code not in RETRY_STATUS:
+                break
+        if i + 1 < tries:
+            time.sleep(delay)
+            delay *= 2
+    raise RuntimeError(last)
+
+
 def fetch_offers(keyword: str, session: requests.Session | None = None) -> list[dict]:
     """
     키워드로 네이버 쇼핑 상품 목록을 반환.
@@ -497,13 +527,9 @@ def fetch_offers(keyword: str, session: requests.Session | None = None) -> list[
     errors = []
     for base, where in ((BASE, "m_shp"), (DESKTOP_BASE, "shopping")):
         try:
-            res = s.get(base, params={"where": where, "query": keyword},
-                        headers=HEADERS, timeout=15)
+            res = _get_page(s, base, {"where": where, "query": keyword})
         except Exception as e:
-            errors.append(f"{where}: {type(e).__name__}")
-            continue
-        if res.status_code != 200:
-            errors.append(f"{where}: HTTP {res.status_code}")
+            errors.append(f"{where}: {e}")
             continue
         res.encoding = "utf-8"
         offers = parse_offers(res.text)

@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import time
 import urllib.parse
 from datetime import datetime
 
@@ -42,6 +43,11 @@ EXAMPLE = """상품명\t매입가\t판매가
 에이스하드웨어 _더 밝은 LED십자등_60W(주광색)\t9,200\t14,900
 에이스하드웨어 _더 밝은 LED일자등_30W(주광색)\t4,350\t7,900"""
 
+
+# 표 높이 상한 — 화면 안에서 가로 스크롤바가 보이도록 짧게 유지한다
+TABLE_HEIGHT = 460
+# 여러 상품을 연속 조회할 때 네이버가 막지 않도록 넣는 짧은 휴식(초)
+BULK_PAUSE = 0.5
 
 # 우리 판매가 / 찾은 최저가 강조 색 — 표에서 한눈에 보이도록
 OURS_CELL = "background-color: #DCEBFF; color: #1C4E9C; font-weight: 700;"
@@ -337,10 +343,17 @@ def get_session() -> requests.Session:
     return requests.Session()
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def lookup(name: str, include_shipping: bool, my_price, _session) -> dict:
-    return ns.analyze(name, _session, include_shipping=include_shipping,
-                      my_price=my_price)
+    """조회 결과 캐시 — 성공한 상품만 담아, 실패한 상품은 다시 누를 때 재조회한다."""
+    cache = st.session_state.setdefault("market_cache", {})
+    key = (name, include_shipping, my_price)
+    if key in cache:
+        return cache[key]
+    result = ns.analyze(name, _session, include_shipping=include_shipping,
+                        my_price=my_price)
+    if result.get("ok"):
+        cache[key] = result
+    return result
 
 
 # ══════════════════════════════════════════════════════════
@@ -620,6 +633,8 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
         markets = []
         progress = st.progress(0.0, text="시장 최저가 조회 중...")
         for i, name in enumerate(names):
+            if i:
+                time.sleep(BULK_PAUSE)     # 연속 요청으로 네이버가 막지 않도록 쉬어간다
             # 자사 판매가를 넘겨 최저가가 터무니없이 싼 매물을 '의심'으로 표시한다
             markets.append(lookup(name, include_shipping, float(prices[i]), session))
             progress.progress((i + 1) / len(names), text=f"[{i+1}/{len(names)}] {name}")
@@ -627,11 +642,21 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
     else:
         markets = [{"ok": False, "error": "시장가 조회를 건너뜀"} for _ in names]
 
+    failed = [m for m in markets if not m.get("ok")]
+    if failed:
+        reason = (failed[0].get("error") or "원인 미상").split("(")[0].strip()[:80]
+        st.session_state["market_fail"] = (len(failed), len(markets), reason)
+    else:
+        st.session_state.pop("market_fail", None)
+
     diag_rows, bundle_rows, b2b_rows = [], [], []
     for (_, row), market in zip(table.iterrows(), markets):
         cost = float(row["매입가"]) if pd.notna(row["매입가"]) else None
         price = float(row["판매가"])
         d = diagnose(cost, price, cfg, market)
+        if not market.get("ok") and market.get("error"):
+            d["근거"] = ((d["근거"] + " / ") if d["근거"] else "") + \
+                        f"시장 조회 실패: {market['error'][:80]}"
         if market.get("suspicious"):
             d["판정"] = f"{d['판정']} ⚠️"
             d["근거"] = ((d["근거"] + " / ") if d["근거"] else "") + \
@@ -782,7 +807,7 @@ with tab_dash:
             _highlight_prices(show),
             width="stretch",
             hide_index=True,
-            height=min(38 * (len(show) + 1) + 12, 960),
+            height=min(38 * (len(show) + 1) + 12, TABLE_HEIGHT),
             on_select="rerun",
             selection_mode="single-row",
             key="diag_table",
@@ -836,6 +861,13 @@ with tab_dash:
             st.warning(f"지금 결과는 「{used}」 기준입니다. 「{ship_mode}」로 다시 보려면 진단 실행을 누르세요.")
         st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')} · "
                    f"🟦 우리 판매가 · 🟨 찾은 최저가(상품가)")
+        if st.session_state.get("market_fail"):
+            n_fail, n_all, why = st.session_state["market_fail"]
+            st.warning(
+                f"시장 최저가를 가져오지 못한 상품 {n_fail}/{n_all}건 — {why}. "
+                "네이버가 연속 조회를 잠시 막을 때 생깁니다. 우측 상단 메뉴의 Rerun "
+                "또는 「진단 실행」을 다시 누르면 이미 받은 상품은 캐시에서 바로 나오고 "
+                "실패한 상품만 다시 조회합니다.")
         st.caption("⚠️ 최저가가 매칭 중앙값·자사 판매가의 40% 미만이면 붙는 표시입니다. "
                    "제외하지 않으니 찾은 이미지로 같은 상품인지 확인하세요.")
 
