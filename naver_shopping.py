@@ -37,7 +37,8 @@ BASE = "https://m.search.naver.com/search.naver"
 DESKTOP_BASE = "https://search.naver.com/search.naver"
 
 BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만",
-             "부품", "호환", "리필", "커버만", "소켓만", "파레트", "팔레트", "미포함"]
+             "부품", "호환", "리필", "커버만", "소켓만", "파레트", "팔레트", "미포함",
+             "연동기"]
 
 STOPWORDS = {"EA", "PCS", "SET", "NEW", "THE", "FOR", "ON", "AT", "AND", "OR", "OF", "TO", "IN"}
 
@@ -116,6 +117,9 @@ def query_variants(product_name: str, brands=DEFAULT_BRANDS) -> list[str]:
             variants.append(clean_query(stripped) or stripped)
             break
 
+    for code in model_codes(base)[:1]:
+        variants.append(code)
+
     tokens = (clean_query(stripped) or stripped).split()
     if len(tokens) >= 2:
         variants.append(" ".join(tokens[1:]))
@@ -168,6 +172,25 @@ def spec_signature(text: str) -> tuple[set[tuple[str, str]], set[str]]:
              for n, u in SPEC_RE.findall(t)}
     diams = {_num(n) for n in DIAM_RE.findall(t)}
     return specs, diams
+
+
+# 모델명 (LH850, L201P-F, CR-13 …) — 상품을 특정하는 코드
+MODEL_RE = re.compile(r"[A-Z]{1,5}-?\d{2,4}[A-Z]{0,3}(?:-[A-Z]{1,2})?")
+
+
+def model_codes(text: str) -> list[str]:
+    """상품명에서 모델 코드를 뽑는다. (예: 로그홈 LH850 → LH850)"""
+    body = clean_query(_normalize(text)).upper()
+    found = []
+    for m in MODEL_RE.findall(body):
+        code = m.strip("-")
+        if len(re.sub(r"[^A-Z0-9]", "", code)) >= 4 and code not in found:
+            found.append(code)
+    return found
+
+
+def _norm_code(text: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
 def _title_words(title: str) -> list[str]:
@@ -438,16 +461,24 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
 
     need_specs, need_diams = spec_signature(product_name)
     need_specs = set(need_specs) | {(d, "mm") for d in need_diams}
+    need_models = [_norm_code(c) for c in model_codes(product_name)]
 
     scored = []
     for o in organic:
         if any(b in o["title"] for b in BAD_WORDS):
             continue
-        words_ok = all(_word_ok(w, o["title"]) for w in ko_words)
+        # 모델 코드가 있으면 모델 일치가 상품 동일성의 기준이다
+        # (같은 LH850도 판매처마다 '주키'·'푸시풀' 같은 설명이 달라 붙는다)
+        words_ok = (True if need_models
+                    else all(_word_ok(w, o["title"]) for w in ko_words))
+        title_norm = _norm_code(o["title"])
+        models_ok = all(code in title_norm for code in need_models)
         offer_specs, _ = spec_signature(o["title"])
         scored.append({**o, "score": match_score(tokens, o["title"]),
-                       "strict": words_ok and specs_compatible(need_specs, offer_specs),
+                       "strict": (words_ok and models_ok
+                                  and specs_compatible(need_specs, offer_specs)),
                        "words_ok": words_ok,
+                       "models_ok": models_ok,
                        "spec_full": need_specs.issubset(offer_specs)})
 
     scored.sort(key=lambda x: -x["score"])
@@ -456,7 +487,7 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
         stage = "정밀" if all(o["spec_full"] for o in matched) else "준정밀"
     else:
         # 규격 표기가 빠진 매물은 상품 종류가 같을 때만 받아준다
-        matched = [o for o in scored if o["words_ok"]]
+        matched = [o for o in scored if o["words_ok"] and o["models_ok"]]
         stage = "완화"
 
     if len(matched) >= 5:
