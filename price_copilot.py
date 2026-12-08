@@ -336,8 +336,9 @@ def get_session() -> requests.Session:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def lookup(name: str, include_shipping: bool, _session) -> dict:
-    return ns.analyze(name, _session, include_shipping=include_shipping)
+def lookup(name: str, include_shipping: bool, my_price, _session) -> dict:
+    return ns.analyze(name, _session, include_shipping=include_shipping,
+                      my_price=my_price)
 
 
 # ══════════════════════════════════════════════════════════
@@ -610,13 +611,15 @@ def b2b_plan(cost, price: float, cfg: dict, market: dict) -> dict:
 def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> None:
     """붙여넣은 전체 행을 한 번에 진단해 세션에 저장한다."""
     names = table["상품명"].tolist()
+    prices = table["판매가"].tolist()
     include_shipping = bool(cfg.get("include_shipping", True))
     if fetch_market:
         session = get_session()
         markets = []
         progress = st.progress(0.0, text="시장 최저가 조회 중...")
         for i, name in enumerate(names):
-            markets.append(lookup(name, include_shipping, session))
+            # 자사 판매가를 넘겨 최저가가 터무니없이 싼 매물을 '의심'으로 표시한다
+            markets.append(lookup(name, include_shipping, float(prices[i]), session))
             progress.progress((i + 1) / len(names), text=f"[{i+1}/{len(names)}] {name}")
         progress.empty()
     else:
@@ -627,6 +630,11 @@ def run_bulk_diagnosis(table: pd.DataFrame, cfg: dict, fetch_market: bool) -> No
         cost = float(row["매입가"]) if pd.notna(row["매입가"]) else None
         price = float(row["판매가"])
         d = diagnose(cost, price, cfg, market)
+        if market.get("suspicious"):
+            d["판정"] = f"{d['판정']} ⚠️"
+            d["근거"] = ((d["근거"] + " / ") if d["근거"] else "") + \
+                        "의심: " + (market.get("suspect_reason") or "") + \
+                        " — 이미지로 동일 상품인지 확인"
         d.update({"상품명": row["상품명"], "매입가": cost, "판매가": price})
         diag_rows.append(d)
 
@@ -821,6 +829,8 @@ with tab_dash:
             st.warning(f"지금 결과는 「{used}」 기준입니다. 「{ship_mode}」로 다시 보려면 진단 실행을 누르세요.")
         st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')} · "
                    f"🟨 찾은 최저가(상품가) · 🟩 시장 최저({used})")
+        st.caption("⚠️ 최저가가 매칭 중앙값·자사 판매가의 40% 미만이면 붙는 표시입니다. "
+                   "제외하지 않으니 찾은 이미지로 같은 상품인지 확인하세요.")
 
         buf = io.BytesIO()
         price_df = df[[

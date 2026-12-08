@@ -1,0 +1,153 @@
+"""상품 매칭 회귀 테스트.
+
+L900 드론 키트가 도어락의 정밀 매칭으로 통과했던 문제를 막는다.
+"""
+import naver_shopping as ns
+
+NAME = "로그홈 디지털도어락 주키 무타공 L900"
+
+
+def offer(title, price, shipping=0, mall="몰"):
+    return {"title": title, "price": price, "shipping": shipping,
+            "is_ad": False, "mall": mall, "image": "", "link": ""}
+
+
+def titles(result):
+    return [o["title"] for o in result["matches"]]
+
+
+# ── 수정 1: 모델코드가 있어도 상품 종류는 필수 ─────────────────
+def test_category_word_is_extracted():
+    assert ns.category_words("로그홈 디지털도어락 주키 무타공 L900") == ["디지털도어락"]
+    assert ns.category_words("로그홈 디지털 도어락 주키 무타공 L900") == ["도어락"]
+
+
+def test_drone_propeller_kit_is_not_a_match():
+    drone = offer("PRO SE 드론 프로펠러 블레이드 교체 키트 L900 1개", 12_000)
+    lock = offer("로그홈 디지털 도어락 주키 무타공 L900 번호키", 69_000)
+    r = ns.rank_offers([drone, lock], NAME)
+
+    assert "PRO SE" not in " ".join(titles(r))
+    assert all("드론" not in t for t in titles(r))
+    assert r["cheapest"]["price"] == 69_000
+    assert r["category"] == "디지털도어락"
+
+
+def test_spacing_variant_of_the_same_product_matches():
+    spaced = offer("로그홈 디지털 도어락 주키 무타공 L900 번호키 현관", 69_000)
+    r = ns.rank_offers([spaced], NAME)
+    assert r["ok"] is True
+    assert r["matches"][0]["strict"] is True
+
+
+def test_model_match_without_category_word_is_not_strict():
+    multi = offer("L900 멀티탭 4구 3m 개별스위치", 9_000)
+    r = ns.rank_offers([multi], NAME)
+    assert r["matches"] == []
+    assert r["ok"] is False
+
+
+def test_modifiers_are_scored_not_required():
+    plain = offer("에버넷 디지털 도어락 L900", 71_000)
+    r = ns.rank_offers([plain], NAME)
+    assert r["ok"] is True
+    assert r["matches"][0]["strict"] is True
+
+
+def test_generic_model_is_flagged():
+    assert ns.is_generic_model("L900") is True
+    assert ns.is_generic_model("A100") is True
+    assert ns.is_generic_model("L201P") is False
+    assert ns.is_generic_model("CR-13") is False
+
+
+# ── 수정 3: 검색어 변형 ─────────────────────────────────────
+def test_query_variants_never_use_a_bare_model():
+    variants = ns.query_variants(NAME)
+    assert "L900" not in variants
+    assert any("L900" in q and "도어락" in q.replace(" ", "") for q in variants)
+
+
+def test_query_variants_keep_the_category_word():
+    cats = ns.category_words(NAME)
+    for query in ns.query_variants(NAME):
+        flat = query.replace(" ", "")
+        assert any(c in flat for c in cats), query
+
+
+def test_query_variants_start_with_the_full_name():
+    variants = ns.query_variants(NAME)
+    assert variants[0] == "로그홈 디지털도어락 주키 무타공 L900"
+    assert len(variants) == len(set(variants))
+
+
+# ── 수정 4: 제외어 ─────────────────────────────────────────
+def test_accessory_listings_are_dropped():
+    for title in ("도어락 L900 보호필름 2장", "도어락 L900 거치대",
+                  "도어락 L900 충전기 어댑터"):
+        r = ns.rank_offers([offer(title, 5_000)], NAME)
+        assert r["matches"] == [], title
+
+
+def test_bad_word_is_kept_when_the_product_name_uses_it():
+    name = "드론 프로펠러 교체 키트"
+    r = ns.rank_offers([offer("드론 프로펠러 교체 키트 세트", 30_000)], name)
+    assert r["ok"] is True
+    assert r["match_count"] == 1
+
+
+# ── 수정 5: 최저가 이상 경고 ────────────────────────────────
+def test_cheap_outlier_is_flagged_but_kept():
+    name = "로그홈 디지털도어락 주키 무타공 L201P"
+    offers = [offer("에버넷 도어락 L201P", 20_000),
+              offer("에버넷 도어락 L201P 무타공", 120_000),
+              offer("로그홈 도어락 L201P 푸시풀", 130_000)]
+    r = ns.rank_offers(offers, name)
+
+    assert r["suspicious"] is True
+    assert "40%" in r["suspect_reason"]
+    assert r["match_count"] == 3          # 제외하지 않는다
+    assert r["cheapest"]["price"] == 20_000
+
+
+def test_flag_compares_against_our_own_price():
+    name = "로그홈 디지털도어락 주키 무타공 L201P"
+    offers = [offer("에버넷 도어락 L201P", 70_000),
+              offer("에버넷 도어락 L201P 무타공", 72_000),
+              offer("로그홈 도어락 L201P 푸시풀", 74_000)]
+
+    assert ns.rank_offers(offers, name, my_price=200_000)["suspicious"] is True
+    assert ns.rank_offers(offers, name, my_price=150_000)["suspicious"] is False
+
+
+def test_confidence_drops_one_step_when_flagged():
+    name = "로그홈 디지털도어락 주키 무타공 L201P"
+    clean = [offer("에버넷 도어락 L201P", p) for p in (100_000, 101_000, 102_000)]
+    dirty = [offer("에버넷 도어락 L201P", 20_000)] + \
+            [offer("에버넷 도어락 L201P", p) for p in (120_000, 130_000)]
+
+    ok = ns.rank_offers(clean, name)
+    bad = ns.rank_offers(dirty, name)
+    assert ok["suspicious"] is False and bad["suspicious"] is True
+    assert ok["confidence"] == "보통"          # 정밀 3건
+    assert bad["confidence"] == "낮음"         # 한 단계 낮춤
+
+
+def test_many_precise_matches_reach_high_confidence():
+    name = "로그홈 디지털도어락 푸시풀 L201P"
+    offers = [offer("에버넷 도어락 L201P", p) for p in
+              (100_000, 101_000, 102_000, 103_000, 104_000, 105_000)]
+    r = ns.rank_offers(offers, name)
+    assert r["stage"] == "정밀"
+    assert r["confidence"] == "높음"
+
+
+# ── analyze 배선 ───────────────────────────────────────────
+def test_analyze_passes_our_price_through(monkeypatch):
+    offers = [offer("에버넷 도어락 L201P", 100_000),
+              offer("에버넷 도어락 L201P 무타공", 110_000)]
+    monkeypatch.setattr(ns, "fetch_offers", lambda query, session=None: offers)
+
+    r = ns.analyze("로그홈 디지털도어락 주키 무타공 L201P", my_price=300_000)
+    assert r["suspicious"] is True
+    assert "자사 판매가" in r["suspect_reason"]

@@ -36,9 +36,13 @@ HEADERS = {
 BASE = "https://m.search.naver.com/search.naver"
 DESKTOP_BASE = "https://search.naver.com/search.naver"
 
+# 경쟁 상품이 아닌 매물 — 부품·소모품, 다른 분야 신호.
+# 상품명 자체에 들어 있는 단어는 rank_offers 에서 제외어로 쓰지 않는다.
 BAD_WORDS = ["중고", "리퍼", "샘플", "파손", "렌탈", "대여", "반품", "부품만", "케이스만",
              "부품", "호환", "리필", "커버만", "소켓만", "파레트", "팔레트", "미포함",
-             "연동기"]
+             "연동기",
+             "드론", "프로펠러", "블레이드", "교체키트", "교체 키트", "필름", "보호필름",
+             "거치대", "충전기", "배터리", "케이스", "스티커"]
 
 STOPWORDS = {"EA", "PCS", "SET", "NEW", "THE", "FOR", "ON", "AT", "AND", "OR", "OF", "TO", "IN"}
 
@@ -80,6 +84,14 @@ DEFAULT_BRANDS = ("에이스하드웨어", "SEE", "로그홈")
 GENERIC_WORDS = {"더", "밝은", "고급", "프리미엄", "국산", "정품", "신형", "업그레이드",
                   "대용량", "인기", "길이", "색상", "컬러"}
 
+# 상품 종류가 아닌 수식어 — 같은 상품이라도 판매처마다 붙였다 뗐다 한다.
+# 필수 조건이 아니라 match_score 가산으로만 쓴다.
+MODIFIER_WORDS = {"주키", "푸시풀", "무타공", "디지털", "일체형", "레버형", "터치형",
+                  "카드", "번호", "번호키", "현관", "아파트", "교체", "자가설치",
+                  "수리", "설치", "구형", "신형", "버전", "버젼", "낱개"}
+COLOR_WORDS = {"주광색", "전구색", "자연광", "백색", "흑색", "은색",
+               "화이트", "블랙", "실버", "골드"}
+
 
 def clean_query(text: str) -> str:
     text = str(text)
@@ -101,10 +113,12 @@ def _normalize(text: str) -> str:
 
 def query_variants(product_name: str, brands=DEFAULT_BRANDS) -> list[str]:
     """
-    조사 우선순위: 브랜드+상품명 → 상품명(브랜드 제거) → 핵심 상품명.
+    조사 우선순위: 브랜드+상품명 → 상품명(브랜드 제거) → 종류+모델코드 → 핵심 상품명.
 
     자사 PB 브랜드가 상품명에 들어 있으면 그 브랜드의 판매처만 잡혀 가격 조사가
     되지 않는다. 그래서 브랜드를 떼어낸 검색어까지 순서대로 시도한다.
+    모델코드 단독 검색(L900)은 다른 분야 상품만 끌어오므로 만들지 않고,
+    상품 종류가 빠진 검색어도 버린다.
     """
     base = _normalize(product_name)
     variants = [clean_query(base) or base]
@@ -117,22 +131,35 @@ def query_variants(product_name: str, brands=DEFAULT_BRANDS) -> list[str]:
             variants.append(clean_query(stripped) or stripped)
             break
 
-    for code in model_codes(base)[:1]:
-        variants.append(code)
-
+    cats = category_words(product_name, brands)
+    codes = model_codes(base)
     tokens = (clean_query(stripped) or stripped).split()
+
+    # 종류 명사 + 모델코드 (예: "디지털도어락 L900")
+    if cats and codes:
+        head = [t for t in tokens
+                if t not in MODIFIER_WORDS and t not in GENERIC_WORDS
+                and _norm_code(t) != _norm_code(codes[0])]
+        if head:
+            variants.append(f"{' '.join(head)} {codes[0]}")
+
     if len(tokens) >= 2:
-        variants.append(" ".join(tokens[1:]))
-        core = [t for t in tokens if t not in GENERIC_WORDS]
-        if core and core != tokens:
-            variants.append(" ".join(core))
+        shorter = " ".join(tokens[1:])
+        if _has_category(shorter, cats):
+            variants.append(shorter)
+        core = " ".join(t for t in tokens if t not in GENERIC_WORDS)
+        if core and core.split() != tokens and _has_category(core, cats):
+            variants.append(core)
 
     seen, out = set(), []
     for q in variants:
         q = q.strip()
-        if q and q not in seen:
-            seen.add(q)
-            out.append(q)
+        if not q or q in seen:
+            continue
+        if cats and not _has_category(q, cats):
+            continue
+        seen.add(q)
+        out.append(q)
     return out
 
 
@@ -144,6 +171,42 @@ def strip_brand(product_name: str, brands=DEFAULT_BRANDS) -> str:
         if m and m.end() < len(base):
             return (clean_query(base[m.end():]) or base[m.end():]).strip()
     return clean_query(base) or base
+
+
+def detect_brand(product_name: str, brands=DEFAULT_BRANDS) -> str:
+    """상품명 앞에 붙은 브랜드 이름(없으면 빈 문자열)."""
+    base = _normalize(product_name)
+    for brand in brands:
+        if re.match(rf"^{re.escape(brand)}\s*[-_/]?\s*", base, flags=re.I):
+            return brand
+    return ""
+
+
+def category_words(product_name: str, brands=DEFAULT_BRANDS) -> list[str]:
+    """
+    상품 '종류'를 가리키는 한글 명사를 뽑는다 (도어락·멀티탭·십자등·용접봉).
+
+    모델코드가 있어도 이 단어가 제목에 없으면 다른 상품이다.
+    수식어(주키·무타공)·색상·규격은 종류가 아니므로 뺀다.
+    """
+    text = clean_query(_normalize(strip_brand(product_name, brands) or product_name))
+    words = []
+    for tok in re.findall(r"[가-힣]{2,}", text):
+        if tok in GENERIC_WORDS or tok in MODIFIER_WORDS or tok in COLOR_WORDS:
+            continue
+        if re.search(r"\d", tok):
+            continue
+        if tok not in words:
+            words.append(tok)
+    return words
+
+
+def _has_category(query: str, cats: list[str]) -> bool:
+    """검색어에 상품 종류 단어가 들어 있는지 (띄어쓰기 무시)."""
+    if not cats:
+        return True
+    flat = query.replace(" ", "")
+    return any(c in flat or _word_ok(c, query) for c in cats)
 
 
 def tokenize(text: str) -> list[str]:
@@ -191,6 +254,15 @@ def model_codes(text: str) -> list[str]:
 
 def _norm_code(text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", text.upper())
+
+
+# L900·A100 처럼 알파벳 1~2자 + 숫자 3자리인 짧은 코드는 여러 분야에서 흔히 쓰인다
+GENERIC_MODEL_RE = re.compile(r"^[A-Z]{1,2}-?\d{3}(?:-[A-Z]{1,2})?$")
+
+
+def is_generic_model(code: str) -> bool:
+    """범용 모델코드인지 — 일치만으로 같은 상품이라 판단하면 안 되는 코드."""
+    return bool(GENERIC_MODEL_RE.match(_norm_code(code)))
 
 
 def _title_words(title: str) -> list[str]:
@@ -445,39 +517,67 @@ def _effective(offer: dict, include_shipping: bool = True) -> int:
     return offer["price"] + ((offer["shipping"] or 0) if include_shipping else 0)
 
 
+def _confidence(stage: str, count: int, suspicious: bool, generic_model: bool) -> str:
+    """매칭 단계·건수·의심 플래그로 신뢰도를 정한다. 의심이면 한 단계 낮춘다."""
+    if stage == "정밀" and count >= 5:
+        level = 2
+    elif stage in ("정밀", "준정밀"):
+        level = 1
+    else:
+        level = 0
+    if generic_model:
+        level = min(level, 1)   # L900 같은 범용 코드만으로는 '높음'이 될 수 없다
+    if suspicious:
+        level -= 1
+    return ("낮음", "보통", "높음")[max(0, level)]
+
+
 def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
-                include_shipping: bool = True) -> dict:
+                include_shipping: bool = True, my_price: float | None = None,
+                brand_hint: str | None = None, brands=DEFAULT_BRANDS) -> dict:
     """
     상품명 매칭으로 비교 가능한 경쟁 상품을 고르고 시장 지표를 계산.
     광고(is_ad) 상품은 시장 최저가 계산에서 제외한다.
+
+    매칭 규칙
+    - 상품 종류 명사(도어락·십자등)는 모델코드가 있어도 제목에 있어야 한다.
+      L900 처럼 짧은 범용 코드는 다른 분야 제품에도 붙기 때문이다.
+    - 수식어(주키·무타공)와 브랜드는 필수가 아니라 점수 가산만 한다.
+    - 최저가가 중앙값·자사 판매가의 40% 미만이면 제외하지 않고 '의심' 플래그만 단다.
     """
     organic = [o for o in offers if not o.get("is_ad")]
     tokens = tokenize(product_name)
-    # 상품 종류를 가리키는 한글 토큰(예: 십자등·아크용접봉)은 반드시 포함돼야 같은 상품이다.
-    # 같은 브랜드의 다른 제품(다운라이트 등)이 경쟁사로 섞이는 것을 막는다.
-    core_words = [t for t in tokens
-                  if not re.search(r"\d", t) and t not in GENERIC_WORDS and len(t) >= 2]
-    ko_words = [t for t in core_words if re.search(r"[가-힣]", t)]
+    cats = category_words(product_name, brands)
+    name_flat = _normalize(product_name).replace(" ", "")
+    mods = [w for w in MODIFIER_WORDS if w in name_flat]
+    # 사용자가 상품명에 직접 쓴 단어는 제외어로 쓰지 않는다
+    bad = [b for b in BAD_WORDS if b.replace(" ", "") not in name_flat]
+    brand = (brand_hint or "").strip()
 
     need_specs, need_diams = spec_signature(product_name)
     need_specs = set(need_specs) | {(d, "mm") for d in need_diams}
     need_models = [_norm_code(c) for c in model_codes(product_name)]
+    generic_model = bool(need_models) and all(is_generic_model(c) for c in need_models)
 
     scored = []
     for o in organic:
-        if any(b in o["title"] for b in BAD_WORDS):
+        title = o["title"]
+        title_flat = title.replace(" ", "")
+        if any(b in title or b.replace(" ", "") in title_flat for b in bad):
             continue
-        # 모델 코드가 있으면 모델 일치가 상품 동일성의 기준이다
-        # (같은 LH850도 판매처마다 '주키'·'푸시풀' 같은 설명이 달라 붙는다)
-        words_ok = (True if need_models
-                    else all(_word_ok(w, o["title"]) for w in ko_words))
-        title_norm = _norm_code(o["title"])
+        # 상품 종류가 같아야 같은 상품이다 (L900 도어락 ↔ L900 드론 키트)
+        cat_ok = (not cats) or any(_word_ok(w, title) for w in cats)
+        title_norm = _norm_code(title)
         models_ok = all(code in title_norm for code in need_models)
-        offer_specs, _ = spec_signature(o["title"])
-        scored.append({**o, "score": match_score(tokens, o["title"]),
-                       "strict": (words_ok and models_ok
+        offer_specs, _ = spec_signature(title)
+        score = match_score(tokens, title)
+        score += 2 * sum(1 for m in mods if m in title_flat)          # 수식어는 가산만
+        score += 2 if (brand and brand in title) else 0                # 브랜드도 가산만
+        score += 3 if (need_models and models_ok and not generic_model) else 0
+        scored.append({**o, "score": score,
+                       "strict": (cat_ok and models_ok
                                   and specs_compatible(need_specs, offer_specs)),
-                       "words_ok": words_ok,
+                       "words_ok": cat_ok,
                        "models_ok": models_ok,
                        "spec_full": need_specs.issubset(offer_specs)})
 
@@ -502,11 +602,23 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
 
     if not matched:
         return {"ok": False, "matches": [], "stage": stage, "bundle_sizes": {},
-                "match_count": 0, "ad_count": sum(1 for o in offers if o.get("is_ad"))}
+                "match_count": 0, "suspicious": False, "suspect_reason": "",
+                "confidence": "낮음", "generic_model": generic_model,
+                "ad_count": sum(1 for o in offers if o.get("is_ad"))}
 
     matched.sort(key=lambda x: _effective(x, include_shipping))
     cheapest = matched[0]
     eff = [_effective(o, include_shipping) for o in matched]
+    low = min(eff)
+
+    # 5건 미만에서도 돌아가는 이상치 검사 — 제외하지 않고 표시만 한다
+    suspects = []
+    med = median(eff)
+    if med and low < med * 0.4:
+        suspects.append(f"최저가 {low:,}원이 매칭 중앙값 {int(med):,}원의 40% 미만")
+    if my_price and low < float(my_price) * 0.4:
+        suspects.append(f"최저가 {low:,}원이 자사 판매가 {int(my_price):,}원의 40% 미만")
+    suspicious = bool(suspects)
 
     sizes: dict[int, int] = {}
     for o in matched:
@@ -519,19 +631,25 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
         "ok": True,
         "matches": matched[:top_n],
         "cheapest": cheapest,
-        "low_eff": min(eff),
-        "median_eff": int(median(eff)),
+        "low_eff": low,
+        "median_eff": int(med),
         "high_eff": max(eff),
         "match_count": len(matched),
         "free_ship_ratio": sum(1 for o in matched if (o["shipping"] or 0) == 0) / len(matched),
         "stage": stage,
+        "suspicious": suspicious,
+        "suspect_reason": " / ".join(suspects),
+        "confidence": _confidence(stage, len(matched), suspicious, generic_model),
+        "generic_model": generic_model,
+        "category": cats[0] if cats else "",
         "bundle_sizes": dict(sorted(sizes.items(), key=lambda x: -x[1])),
         "ad_count": sum(1 for o in offers if o.get("is_ad")),
     }
 
 
 def analyze(product_name: str, session: requests.Session | None = None,
-            min_matches: int = 3, include_shipping: bool = True) -> dict:
+            min_matches: int = 3, include_shipping: bool = True,
+            my_price: float | None = None) -> dict:
     """
     상품 1건 조회 + 시장 분석.
 
@@ -562,9 +680,11 @@ def analyze(product_name: str, session: requests.Session | None = None,
     if not offers:
         return {"ok": False, "error": last_error or "검색 결과 없음", "matches": [],
                 "stage": "없음", "bundle_sizes": {}, "match_count": 0,
+                "suspicious": False, "suspect_reason": "", "confidence": "낮음",
                 "queries_tried": tried}
 
-    result = rank_offers(offers, market_name, include_shipping=include_shipping)
+    result = rank_offers(offers, market_name, include_shipping=include_shipping,
+                         my_price=my_price, brand_hint=detect_brand(product_name))
     result["query_used"] = " / ".join(variants)
     result["queries_tried"] = tried
     result["offer_count"] = len(offers)
