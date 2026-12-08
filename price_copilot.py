@@ -43,16 +43,16 @@ EXAMPLE = """상품명\t매입가\t판매가
 에이스하드웨어 _더 밝은 LED일자등_30W(주광색)\t4,350\t7,900"""
 
 
-# 찾은 최저가 강조 색 — 표에서 한눈에 보이도록
+# 우리 판매가 / 찾은 최저가 강조 색 — 표에서 한눈에 보이도록
+OURS_CELL = "background-color: #DCEBFF; color: #1C4E9C; font-weight: 700;"
 LOWEST_CELL = "background-color: #FFF0D4; color: #C92A2A; font-weight: 700;"
-MARKET_LOW_CELL = "background-color: #DCF5E3; color: #1B7A34; font-weight: 700;"
 CHEAPEST_ROW = "background-color: #FFF6E0; font-weight: 600;"
 
 
 def _highlight_prices(df: pd.DataFrame):
-    """최저가(상품)·시장 최저 열에 배경색을 입힌 표를 돌려준다."""
+    """우리 판매가·찾은 최저가 열에 배경색을 입힌 표를 돌려준다."""
     styler = df.style
-    cols = (("최저가(상품)", LOWEST_CELL), ("시장최저(배송포함)", MARKET_LOW_CELL))
+    cols = (("판매가", OURS_CELL), ("최저가(상품)", LOWEST_CELL))
     for col, css in cols:
         if col in df.columns:
             styler = styler.apply(
@@ -828,7 +828,7 @@ with tab_dash:
         if used != ship_mode:
             st.warning(f"지금 결과는 「{used}」 기준입니다. 「{ship_mode}」로 다시 보려면 진단 실행을 누르세요.")
         st.caption(f"가격 기준: {used} · 분석 {st.session_state.get('analyzed_at', '')} · "
-                   f"🟨 찾은 최저가(상품가) · 🟩 시장 최저({used})")
+                   f"🟦 우리 판매가 · 🟨 찾은 최저가(상품가)")
         st.caption("⚠️ 최저가가 매칭 중앙값·자사 판매가의 40% 미만이면 붙는 표시입니다. "
                    "제외하지 않으니 찾은 이미지로 같은 상품인지 확인하세요.")
 
