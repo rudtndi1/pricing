@@ -513,6 +513,38 @@ def fetch_offers(keyword: str, session: requests.Session | None = None) -> list[
     raise RuntimeError("네이버 조회 실패(" + ", ".join(errors) + ")")
 
 
+def _lead_word(title: str) -> str:
+    """제목 맨 앞의 제조사·브랜드 후보 낱말 (모델코드면 빈값)."""
+    t = re.sub(r"^[\s\[\]()【】,·]+", "", title)
+    parts = t.split()
+    if not parts:
+        return ""
+    word = parts[0].strip("[](),·/")
+    if not re.search(r"[가-힣A-Za-z]", word) or re.search(r"\d", word):
+        return ""          # CR-13, EN950 같은 모델코드는 브랜드가 아니다
+    return word
+
+
+def market_brand(matched: list[dict], cats: list[str]) -> str:
+    """
+    매칭된 상품들이 공통으로 제목 앞에 붙인 낱말 = 그 상품의 브랜드/제조사.
+    한두 건에서만 보이는 낱말은 우연일 수 있으므로 쓰지 않는다.
+    """
+    skip = set(MODIFIER_WORDS) | GENERIC_WORDS | set(cats)
+    counts: dict[str, int] = {}
+    for o in matched:
+        w = _lead_word(o["title"])
+        if not w or len(w) > 12 or w.replace(" ", "") in skip:
+            continue
+        counts[w] = counts.get(w, 0) + 1
+    if not counts:
+        return ""
+    best, n = max(counts.items(), key=lambda x: x[1])
+    if n < 3 or n < len(matched) * 0.7:      # 거의 모든 매물이 붙였을 때만 브랜드로 인정
+        return ""
+    return best
+
+
 def _effective(offer: dict, include_shipping: bool = True) -> int:
     return offer["price"] + ((offer["shipping"] or 0) if include_shipping else 0)
 
@@ -603,7 +635,7 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
     if not matched:
         return {"ok": False, "matches": [], "stage": stage, "bundle_sizes": {},
                 "match_count": 0, "suspicious": False, "suspect_reason": "",
-                "confidence": "낮음", "generic_model": generic_model,
+                "confidence": "낮음", "generic_model": generic_model, "brand": "",
                 "ad_count": sum(1 for o in offers if o.get("is_ad"))}
 
     matched.sort(key=lambda x: _effective(x, include_shipping))
@@ -641,6 +673,7 @@ def rank_offers(offers: list[dict], product_name: str, top_n: int = 30,
         "suspect_reason": " / ".join(suspects),
         "confidence": _confidence(stage, len(matched), suspicious, generic_model),
         "generic_model": generic_model,
+        "brand": market_brand(matched, cats),
         "category": cats[0] if cats else "",
         "bundle_sizes": dict(sorted(sizes.items(), key=lambda x: -x[1])),
         "ad_count": sum(1 for o in offers if o.get("is_ad")),

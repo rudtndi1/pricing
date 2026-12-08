@@ -151,3 +151,29 @@ def test_analyze_passes_our_price_through(monkeypatch):
     r = ns.analyze("로그홈 디지털도어락 주키 무타공 L201P", my_price=300_000)
     assert r["suspicious"] is True
     assert "자사 판매가" in r["suspect_reason"]
+
+
+def _offers(*titles):
+    return [{"title": t, "price": 10000, "shipping": 0, "mall": "몰",
+             "is_ad": False, "product_id": t[:8]} for t in titles]
+
+
+def test_brand_from_titles_that_all_share_it():
+    matched = _offers("에버넷 L900 미니주키 도어락", "에버넷 L900 도어락 번호키",
+                      "에버넷 L900 레버형 도어락", "에버넷 L900 현관 도어락",
+                      "에버넷 L900 카드키 도어락")
+    assert ns.market_brand(matched, ["도어락"]) == "에버넷"
+
+
+def test_brand_needs_most_titles_not_just_a_few():
+    # 5/12 만 '철판'으로 시작 — 우연일 수 있으므로 브랜드로 쓰지 않는다
+    matched = _offers(*(["철판 파이프 CR-13 조선 용접봉"] * 5
+                        + ["조선 선재 용접봉 CR-13"] * 4
+                        + ["CR-13 조선 선재 아크 용접봉"] * 3))
+    assert ns.market_brand(matched, ["용접봉"]) == ""
+
+
+def test_brand_skips_model_codes_and_category_words():
+    matched = _offers("CR-13 조선 선재 용접봉", "EN950 에버넷 도어락",
+                      "도어락 에버넷 L900", "L900 에버넷 도어락")
+    assert ns.market_brand(matched, ["도어락"]) == ""

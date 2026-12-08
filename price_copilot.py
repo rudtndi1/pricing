@@ -155,6 +155,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         "시장중앙(배송포함)": None,
         "경쟁사수": 0,
         "판매처": "",
+        "브랜드": "",
         "경쟁배송비": "",
         "가격지수": None,
         "판정": "",
@@ -176,6 +177,7 @@ def diagnose(cost, price: float, cfg: dict, market: dict) -> dict:
         out["경쟁사수"] = market["match_count"]
         cheap = market["cheapest"]
         out["판매처"] = cheap["mall"] or "판매처 미표기"
+        out["브랜드"] = market.get("brand") or "-"
         out["경쟁배송비"] = "무료" if (cheap["shipping"] or 0) == 0 else f"{cheap['shipping']:,}원"
         out["이미지"] = cheap.get("image") or ""
         out["링크"] = cheap.get("link") or cheap.get("search_link") or ""
@@ -666,7 +668,7 @@ def render_market_detail(r: dict, m: dict | None) -> None:
 
     if r.get("이미지"):
         st.image(r["이미지"], width=150)
-    st.markdown(f"최저가 판매처: **{r['판매처'] or '판매처 미표기'}** · 배송비 {r['경쟁배송비'] or '-'}")
+    st.markdown(f"최저가 판매처: **{r['판매처'] or '판매처 미표기'}** · 브랜드 {r.get('브랜드') or '-'} · 배송비 {r['경쟁배송비'] or '-'}")
     if r.get("링크"):
         st.link_button("최저가 상품 열기", r["링크"])
     if m and m.get("query_used"):
@@ -772,9 +774,9 @@ with tab_dash:
         used = st.session_state.get("ship_mode_used", "배송비 포함")
         df = pd.DataFrame(rows)
         show = df[[
-            "상품명", "이미지", "경쟁상품", "매입가", "판매가", "이익(원)", "마진율(%)",
+            "상품명", "이미지", "경쟁상품", "브랜드", "판매처", "매입가", "판매가", "이익(원)", "마진율(%)",
             "최저가(상품)", "최저가배송비", "시장최저(배송포함)", "시장중앙(배송포함)",
-            "가격지수", "판정", "권장가", "판매처", "링크",
+            "가격지수", "판정", "권장가", "링크",
         ]].copy()
         event = st.dataframe(
             _highlight_prices(show),
@@ -809,7 +811,12 @@ with tab_dash:
                     help="우리 판매가 ÷ 시장 최저가. 1.0보다 크면 우리가 비싸다."),
                 "판정": st.column_config.TextColumn("판정", width="medium"),
                 "권장가": st.column_config.NumberColumn("권장가", format="%,d원"),
-                "판매처": st.column_config.TextColumn("최저가 판매처", width="medium"),
+                "브랜드": st.column_config.TextColumn(
+                    "브랜드(제조사)", width="small",
+                    help="찾은 상품들이 공통으로 앞에 붙인 제조사·브랜드 이름"),
+                "판매처": st.column_config.TextColumn(
+                    "판매처(업체명)", width="medium",
+                    help="최저가 경쟁 상품을 파는 쇼핑몰·업체명 (예: 홈앤락, G마켓, iMarket)"),
                 "링크": st.column_config.LinkColumn("최저가 링크", display_text="열기", width="small"),
             },
         )
@@ -834,7 +841,7 @@ with tab_dash:
 
         buf = io.BytesIO()
         price_df = df[[
-            "상품명", "경쟁상품", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
+            "상품명", "경쟁상품", "브랜드", "매입가", "판매가", "이익(원)", "마진율(%)", "시장최저(배송포함)",
             "시장중앙(배송포함)", "가격지수", "판정", "권장가", "판매처", "경쟁배송비",
             "근거", "이미지", "링크",
         ]]
